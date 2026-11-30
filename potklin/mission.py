@@ -123,6 +123,7 @@ class Carry:
     writes: int = 0
     integrity: tuple = ()
     notes: str = ""
+    limits: object = None
     # Commands kept for the holdout, also in the runs that carry no holdout.
     hidden: frozenset = frozenset()
 
@@ -227,6 +228,9 @@ class _Run:
             started = self.snapshot()
             baseline = self.evaluate(self.checks) if self.carry is None else self.carry.baseline
             for _ in range(max_steps):
+                if self.over_limit():
+                    status = "limit_exceeded"
+                    break
                 status_after, answer_after = self.step(think)
                 answer = answer_after if answer_after is not None else answer
                 if status_after:
@@ -235,13 +239,17 @@ class _Run:
         except Exception as e:
             status, error = "failed", short(f"{type(e).__name__}: {e}", 500)
             journal.append(self.mission, "mission_error", {"type": type(e).__name__})
+        if self.over_limit():
+            status = "limit_exceeded"
         if status == "invalid_action":
             # If the server's complaint is what ended the mission, show it.
             error = self.reply_error
         held, untracked, tampered = [], None, []
         try:
             # The last successful finish already evaluated this exact state.
-            final = self.passing if status == "checks_passed" else self.evaluate(self.checks)
+            # Past a ceiling nothing more is run, verification included: it is reported as not done.
+            final = [] if status == "limit_exceeded" else \
+                self.passing if status == "checks_passed" else self.evaluate(self.checks)
             if self.holdout and final and verdict.passed(final):
                 # Run once, after the model's last reply: nothing here can reach it.
                 held = self.evaluate(self.holdout)
@@ -271,6 +279,7 @@ class _Run:
                 "checks": final, "holdout": held, "protected_changes": tampered, "changes": changes, "diff": diff,
                 "untracked_changes": untracked, "tracking_note": self.tracking_note, "rollback": rollback,
                 "replies": self.replies, "writes": self.writes,
+                "limit": self.carry.limits.reason if self.carry is not None and self.carry.limits else None,
                 "metrics": {**self.runner.metrics.summary(measured), "compactions": self.memory.compactions},
                 "observations": self.observations, "seconds": time.monotonic() - start}
 
@@ -284,6 +293,10 @@ class _Run:
             return acceptance.evaluate(checks, self.runner.workspace, self.runner.commands)
         finally:
             self.runner.metrics.verification(time.monotonic() - started)
+
+    def over_limit(self):
+        limits = self.carry.limits if self.carry is not None else None
+        return limits is not None and limits.breached() is not None
 
     def evaluate(self, checks):
         """Run checks and remember any existing file that running them altered."""

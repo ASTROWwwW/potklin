@@ -83,15 +83,15 @@ class Orchestration(unittest.TestCase):
         self.assertEqual((result["status"], [a["task"] for a in result["attempts"]]), ("verification_failed", ["direct"]))
 
     def test_a_failure_escalates_to_a_plan_and_keeps_one_diff(self):
-        model = Script(DONE, DONE, plan("find the bug", "fix the operator"), "the bug is the minus sign",
+        model = Script(DONE, DONE, plan("find the bug", "fix the operator"), READ, "the bug is the minus sign",
                        READ, fix(), "fixed", DONE)
         result = self.run_with(model, mode="auto")
         self.assertEqual(result["status"], "verified", result)
         self.assertEqual([a["task"] for a in result["attempts"]], ["direct", "t0", "t1", "verify"])
         self.assertEqual(result["changes"], ["calc.py"])
         self.assertIn("-    return a - b", result["diff"])
-        self.assertIn("the bug is the minus sign", model.prompts[4][1]["content"])
-        self.assertIn("own claims", model.prompts[4][1]["content"])
+        self.assertIn("the bug is the minus sign", model.prompts[5][1]["content"])
+        self.assertIn("own claims", model.prompts[5][1]["content"])
 
     def test_a_read_only_step_cannot_write(self):
         model = Script(plan("look", "edit"), READ, fix(), "looked", READ, fix(), "edited", DONE)
@@ -107,14 +107,14 @@ class Orchestration(unittest.TestCase):
         self.assertFalse(result["verified"])
 
     def test_review_counts_writes_made_by_earlier_steps(self):
-        model = Script(plan("look", "edit"), "looked", READ, fix(), "edited", DONE, DONE)
+        model = Script(plan("look", "edit"), READ, "looked", READ, fix(), "edited", DONE, DONE)
         result = self.run_with(model, mode="deep", review=True)
         self.assertEqual((result["status"], result["verdict"]["review"]), ("verified", "completed"), result)
 
     def test_a_stalled_step_is_split_once(self):
         stall = [call("files.list", path=".")] * 4
-        model = Script(plan("look", "edit"), "looked", *stall,
-                       plan("read it", "change it"), "read", READ, fix(), "changed", DONE)
+        model = Script(plan("look", "edit"), READ, "looked", *stall,
+                       plan("read it", "change it"), READ, "read", READ, fix(), "changed", DONE)
         result = self.run_with(model, mode="deep")
         self.assertEqual(result["status"], "verified", result)
         self.assertEqual([t["id"] for t in result["tasks"]], ["t0", "t1xt0", "t1xt1"])
@@ -143,7 +143,7 @@ class Orchestration(unittest.TestCase):
     def test_a_holdout_command_stays_hidden_from_every_step(self):
         self.commands = CommandSet(self.root, {"test": [sys.executable, "tests/check.py"],
                                                "secret": [sys.executable, "-c", "pass"]})
-        model = Script(plan("look", "edit"), call("commands.run", name="secret"), "looked", READ, fix(), "ok", DONE)
+        model = Script(plan("look", "edit"), call("commands.run", name="secret"), READ, "looked", READ, fix(), "ok", DONE)
         result = self.run_with(model, mode="deep", holdout=["command:secret"])
         self.assertEqual(result["status"], "verified", result)
         self.assertNotIn("secret", json.dumps([m for p in model.prompts[1:2] for m in p]))
@@ -181,7 +181,8 @@ class ExternalVerifier(unittest.TestCase):
                          ("verified", True, "passed"))
 
     def test_a_rejection_escalates_to_a_plan_and_sees_every_step(self):
-        model = Script("no idea", plan("find the first", "find the second"), "A1", "B2", "A1 and B2")
+        look = call("files.list", path=".")
+        model = Script("no idea", plan("find the first", "find the second"), look, "A1", look, "B2", "A1 and B2")
         seen = []
 
         def verifier(result):
@@ -232,7 +233,7 @@ class Resume(unittest.TestCase):
         return model, self.orchestrator(model).resume(identifier, grants or self.GRANTS, accept)
 
     def test_the_interrupted_step_is_undone_and_finished_steps_are_kept(self):
-        identifier = self.interrupt(plan("look", "edit"), "the minus sign", READ, fix(new="a * b"), mode="deep")
+        identifier = self.interrupt(plan("look", "edit"), READ, "the minus sign", READ, fix(new="a * b"), mode="deep")
         self.assertIn("a * b", self.source())
         model, result = self.resume(identifier, READ, fix(), "fixed", DONE)
         self.assertEqual(result["status"], "verified", result)
@@ -267,8 +268,11 @@ class Resume(unittest.TestCase):
         self.assertEqual((result["status"], result["verified"]), ("protected_modified", False))
 
     def test_rollback_after_resume_keeps_an_edit_the_user_made_meanwhile(self):
-        identifier = self.interrupt(plan("write notes", "finish"), call("files.create", path="notes.py", text="v1\n"),
+        writing = {"tasks": [{"id": "t0", "goal": "write notes", "writes": True},
+                             {"id": "t1", "goal": "finish", "depends": ["t0"], "writes": True}]}
+        identifier = self.interrupt(writing, call("files.create", path="notes.py", text="v1\n"),
                                     "noted", mode="deep", rollback_on_failure=True)
+        self.assertEqual((self.root / "notes.py").read_bytes(), b"v1\n")
         (self.root / "notes.py").write_bytes(b"my edit\n")
         _, result = self.resume(identifier, call("files.read", path="notes.py"),
                                 call("files.write", path="notes.py", text="v2\n"), "done", *[DONE] * 6, accept=True)

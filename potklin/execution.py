@@ -48,6 +48,8 @@ class CommandSet:
     def __init__(self, root, commands, timeout=120, sandbox=None):
         self.root = Path(root).resolve(strict=True)
         self.sandbox = sandbox
+        # Ceilings of the mission in progress, when there is one.
+        self.limits = None
         if not 1 <= timeout <= 3600:
             raise ValueError("command timeout must be 1..3600 seconds")
         self.timeout = timeout
@@ -89,6 +91,8 @@ class CommandSet:
     def _wait(self, process, sink):
         """Return (timed out, wrote too much)."""
         deadline = time.monotonic() + self.timeout
+        if self.limits is not None:
+            deadline = min(deadline, time.monotonic() + self.limits.remaining())
         while True:
             try:
                 process.wait(timeout=max(0.01, min(0.2, deadline - time.monotonic())))
@@ -98,6 +102,8 @@ class CommandSet:
                     return True, False
                 if os.fstat(sink.fileno()).st_size > MAX_OUTPUT:
                     return False, True
+                if self.limits is not None and self.limits.breached_while_running():
+                    return True, False
 
     def _stop(self, process, container):
         # Killing the client leaves the container running, so it goes first.

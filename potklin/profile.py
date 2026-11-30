@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 LISTS = ("mods", "only", "protect", "check", "holdout")
-NUMBERS = ("steps", "command_timeout")
+NUMBERS = ("steps", "command_timeout", "max_minutes", "max_disk_mb")
 FLAGS = ("rollback_on_failure", "review", "isolate")
 STRINGS = ("sandbox", "mode")
 ALLOWED = (*LISTS, *NUMBERS, *FLAGS, *STRINGS, "commands")

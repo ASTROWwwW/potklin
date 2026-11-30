@@ -15,6 +15,7 @@ class Metrics:
         self.tools = []
         self.verifications = []
         self.previous = ""
+        self.label = ""
 
     def model_call(self, kind, messages, tools, seconds, reply=None, error=None):
         sent = json.dumps(tools or [], ensure_ascii=False) + "".join(json.dumps(m, ensure_ascii=False) for m in messages)
@@ -22,6 +23,8 @@ class Metrics:
         entry = {"kind": kind, "wall_s": round(seconds, 3), "messages": len(messages), "prompt_chars": len(sent),
                  "reused_chars": len(os.path.commonprefix((self.previous, sent)))}
         self.previous = sent
+        if self.label:
+            entry["attempt"] = self.label
         reply = reply or {}
         for source, name in OLLAMA_NANOSECONDS.items():
             if isinstance(reply.get(source), int):
@@ -58,6 +61,17 @@ class Metrics:
             for key in SUMMED:
                 if key in call:
                     total[key] = round(total.get(key, 0) + call[key], 3)
+        for total in kinds.values():
+            for tokens, seconds, rate in (("prompt_tokens", "prompt_s", "prompt_tokens_per_s"),
+                                          ("output_tokens", "output_s", "output_tokens_per_s")):
+                if total.get(seconds):
+                    total[rate] = round(total.get(tokens, 0) / total[seconds], 1)
+        attempts = {}
+        for call in calls:
+            if "attempt" in call:
+                spent = attempts.setdefault(call["attempt"], {"calls": 0, "wall_s": 0})
+                spent["calls"] += 1
+                spent["wall_s"] = round(spent["wall_s"] + call["wall_s"], 3)
         tools = {}
         for name, seconds in self.tools[since[1]:]:
             tools[name] = round(tools.get(name, 0) + seconds, 3)
@@ -67,7 +81,7 @@ class Metrics:
             values = [r[key] for r in readings if r.get(key) is not None]
             return pick(values) if values else None
 
-        return {"model_calls": len(calls), "by_kind": kinds, "tool_seconds": tools,
+        return {"model_calls": len(calls), "by_kind": kinds, "by_attempt": attempts, "tool_seconds": tools,
                 "verification_seconds": round(sum(self.verifications[since[2]:]), 3),
                 "lowest_ram_free_gb": extreme("ram_free_gb", min),
                 "lowest_commit_free_gb": extreme("commit_free_gb", min),

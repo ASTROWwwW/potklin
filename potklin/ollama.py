@@ -36,6 +36,8 @@ class Ollama:
         """`timeout` bounds each silence, before the first output included; `deadline` bounds a whole reply."""
         self.model, self.context, self.threads, self.timeout = model, context, threads, timeout
         self.deadline = max(deadline, timeout)
+        # A time.monotonic() instant past which no reply is awaited: the mission's own ceiling.
+        self.not_after = None
 
     def open(self, path, data=None):
         if path not in {"/api/tags", "/api/chat", "/api/ps", "/api/embed"}:
@@ -45,8 +47,11 @@ class Ollama:
             headers={"Content-Type": "application/json"})
         # Never send local model data via a configured HTTP proxy.
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        patience = self.timeout
+        if self.not_after is not None:
+            patience = min(patience, max(1.0, self.not_after - time.monotonic()))
         try:
-            return opener.open(req, timeout=self.timeout)
+            return opener.open(req, timeout=patience)
         except urllib.error.HTTPError as error:
             raise failure(path, error.code, error.read(300).decode("utf-8", errors="replace")) from error
         except urllib.error.URLError as error:
@@ -88,7 +93,8 @@ class Ollama:
                         if calls:
                             whole["tool_calls"] = calls
                         return {**part, "message": whole, "client": progress()}
-                    if time.monotonic() - started > self.deadline:
+                    late = self.not_after is not None and time.monotonic() > self.not_after
+                    if late or time.monotonic() - started > self.deadline:
                         raise TimeoutError
         except TimeoutError as error:
             state = progress()

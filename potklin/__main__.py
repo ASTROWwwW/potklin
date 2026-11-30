@@ -67,6 +67,8 @@ def parser():
     mission.add_argument("--holdout", action="append", default=[], help="check the model never sees, run once at the end")
     mission.add_argument("--protect", action="append", default=[], help="path or glob the mission must not change")
     mission.add_argument("--rollback-on-failure", action="store_true")
+    mission.add_argument("--max-minutes", type=int, help="wall-clock ceiling of the whole mission; default: 60")
+    mission.add_argument("--max-disk-mb", type=int, help="how much the workspace may grow; default: 2048")
     mission.add_argument("--isolate", action="store_true",
                          help="work on a copy; only a verified result is brought back, and it can be undone")
     mission.add_argument("--apply", choices=["verified", "never"], default="verified",
@@ -175,6 +177,8 @@ def mission_scope(a):
     if a.mode not in MODES:
         raise ValueError("unknown mode: " + a.mode)
     a.steps = a.steps if a.steps is not None else scope.get("steps")
+    a.max_minutes = a.max_minutes if a.max_minutes is not None else scope.get("max_minutes", 60)
+    a.max_disk_mb = a.max_disk_mb if a.max_disk_mb is not None else scope.get("max_disk_mb", 2048)
     a.command_timeout = a.command_timeout if a.command_timeout is not None else scope.get("command_timeout", 120)
     a.rollback_on_failure = a.rollback_on_failure or scope.get("rollback_on_failure", False)
     a.review = a.review if a.review is not None else scope.get("review", True)
@@ -291,7 +295,8 @@ def run_mission(a, journal):
                        "cpus": a.sandbox_cpus, "readonly": a.sandbox_readonly}
         contract = Contract(a.request, sorted(set(a.mods) | ({"commands"} if commands else set())), a.mode, a.steps,
                             a.think, a.allow_write, a.allow_delete, a.only, a.protect, a.check, a.holdout, a.review,
-                            a.rollback_on_failure, stage=stage.id if stage else None, sandbox=sandbox, apply=a.apply)
+                            a.rollback_on_failure, stage=stage.id if stage else None, sandbox=sandbox, apply=a.apply,
+                            max_seconds=a.max_minutes * 60, max_disk_mb=a.max_disk_mb)
         result = build_orchestrator(a, journal, root, commands).start(contract)
         result["isolation"] = commands.isolation() if commands else None
         if stage:

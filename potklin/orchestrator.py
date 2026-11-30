@@ -14,6 +14,7 @@ from itertools import islice
 from . import checks as acceptance
 from . import tree, verdict
 from .checkpoint import Checkpoints
+from .limits import Limits
 from .mission import TEST_ARTIFACTS, Carry
 from .planner import PlanError, make_plan
 
@@ -52,6 +53,8 @@ class Contract:
     stage: str | None = None
     sandbox: dict | None = None
     apply: str = "verified"
+    max_seconds: int = 3600
+    max_disk_mb: int = 2048
 
 
 class RunStore:
@@ -133,6 +136,7 @@ class Orchestrator:
         self.checkpoints = Checkpoints(runner.journal.db)
         self.last = None
         self.measured = runner.metrics.mark()
+        self.limits = None
 
     def start(self, contract):
         if contract.mode not in MODES:
@@ -144,6 +148,8 @@ class Orchestrator:
         if mode["plan"] == "never" and budget > 50:
             raise ValueError("this mode is a single attempt: steps must be 1..50")
         contract.commands = commands_digest(self.runner.commands)
+        root_for_limits = self.runner.workspace.root if self.runner.workspace else None
+        self.limits = Limits(root_for_limits, contract.max_seconds, contract.max_disk_mb * 2**20)
         root = self.runner.workspace.root if self.runner.workspace else None
         checks = [acceptance.parse(c) for c in contract.checks]
         if checks:
@@ -155,6 +161,7 @@ class Orchestrator:
                  "baseline": None, "integrity": [], "writes": 0, "tasks": [], "attempts": [], "signatures": [],
                  "repairs": 0, "failure": "", "inflight": None, "fingerprint": None, "outcome": None,
                  "external": self.verifier is not None}
+        state.update(seconds=0.0, disk_baseline=self.limits.baseline)
         # On record before anything runs, with the state a resume will compare against.
         state["fingerprint"] = self.snapshot()
         self.store.save(state)
@@ -201,6 +208,8 @@ class Orchestrator:
             raise PermissionError("the declared commands differ from the ones this run started with")
         known = len(state["integrity"])
         self.settle(state, accept_changes)
+        self.limits = Limits(self.runner.workspace.root if self.runner.workspace else None, contract["max_seconds"],
+                             contract["max_disk_mb"] * 2**20, state["seconds"], state["disk_baseline"])
         if state["phase"] == "done" and len(state["integrity"]) > known:
             self.revoke(state, state["integrity"][known:])
         state["status"] = "running"
@@ -255,8 +264,8 @@ class Orchestrator:
             if lost:
                 self.distrust(state, "the diff no longer shows what the run first wrote in: " + ", ".join(lost)[:300])
             for task in state["tasks"]:
-                if task["status"] == "done" and set(task["files"]) & set(changed):
-                    task.update(status="pending", report="")
+                if task["status"] == "reported" and set(task["files"]) & set(changed):
+                    task.update(status="pending", report="", evidence={})
         state["fingerprint"] = now
 
     @staticmethod
@@ -292,12 +301,13 @@ class Orchestrator:
         state["inflight"] = {"task": label, "mark": self.checkpoints.mark(state["id"]), "event": event}
         self.store.save(state)
         self.on_event("task", label)
+        self.runner.metrics.label = label
         may_write = contract["allow_write"] and writes
         reserved = {acceptance.parse(c) for c in contract["holdout"]}
         shown = {acceptance.parse(c).target for c in contract["checks"]}
         hidden = frozenset(c.target for c in reserved if c.kind == "command" and c.target not in shown)
         carry = Carry(state["id"], state["baseline"] if final else [], state["guarded"], state["writes"],
-                      tuple(state["integrity"]), notes, hidden)
+                      tuple(state["integrity"]), notes, self.limits, hidden)
         result = self.runner.run(request, set(contract["mods"]), steps, think or contract["think"], may_write,
                                  contract["checks"] if final else (), contract["protect"], False,
                                  contract["allow_delete"] and may_write, contract["only"] if may_write else (),
@@ -313,17 +323,32 @@ class Orchestrator:
         self.store.save(state)
         return result
 
+    def bound(self, active):
+        """The mission's ceilings also bound each command and each model reply."""
+        if self.runner.commands is not None:
+            self.runner.commands.limits = self.limits if active else None
+        if hasattr(self.runner.model, "not_after"):
+            self.runner.model.not_after = time.monotonic() + self.limits.remaining() if active else None
+
     def drive(self, state):
+        self.bound(True)
+        try:
+            self.advance(state)
+        finally:
+            self.bound(False)
+        return self.report(state)
+
+    def advance(self, state):
         mode = MODES[state["contract"]["mode"]]
         while state["phase"] != "done":
             getattr(self, "phase_" + state["phase"])(state, mode)
+            state["seconds"] = self.limits.spent()
             if state["phase"] == "done":
                 # Saved with the phase: a crash before the report must not lose the verdict.
                 state["last"] = {**self.last, "observations": []}
             self.store.save(state)
             if state["status"] == "interrupted":
                 break
-        return self.report(state)
 
     def phase_direct(self, state, mode):
         steps = state["budget"] if mode["plan"] == "never" else min(DIRECT_STEPS, state["budget"])
@@ -380,7 +405,8 @@ class Orchestrator:
 
     def new_tasks(self, steps, depth=0, prefix=""):
         return [{"id": prefix + s["id"], "goal": s["goal"], "depends": [prefix + d for d in s["depends"]],
-                 "writes": s["writes"], "depth": depth, "status": "pending", "report": "", "files": []} for s in steps]
+                 "writes": s["writes"], "depth": depth, "status": "pending", "report": "", "files": [],
+                 "evidence": {}, "problem": ""} for s in steps]
 
     def ask_plan(self, state, request, failure):
         state["steps_used"] += 1
@@ -400,12 +426,18 @@ class Orchestrator:
         state["phase"] = "execute" if state["tasks"] else "verify"
 
     def notes(self, state, needed=None):
-        reports = [f"- {t['id']} ({t['goal'][:100]}): {t['report']}" for t in state["tasks"]
-                   if t["status"] == "done" and (needed is None or t["id"] in needed)]
+        reports = [f"- {t['id']} ({t['goal'][:100]}): observed: {self.summarise(t['evidence'])}; "
+                   f"claimed: {t['report']}" for t in state["tasks"]
+                   if t["status"] == "reported" and (needed is None or t["id"] in needed)]
         if not reports:
             return ""
         return ("Reports of earlier steps. They are the model's own claims, not verified facts: check what you rely on.\n"
                 + "\n".join(reports)[-3000:])
+
+    @staticmethod
+    def summarise(evidence):
+        changed = "changed " + ", ".join(evidence["files_changed"]) if evidence["files_changed"] else "no file changed"
+        return f"{changed}, {evidence['tool_results']} successful tool calls"
 
     def phase_execute(self, state, mode):
         task = next((t for t in state["tasks"] if t["status"] == "pending"), None)
@@ -418,6 +450,7 @@ class Orchestrator:
             return
         request = (f"Overall task, for context only: {state['contract']['request'][:3000]}\n\n"
                    f"Do only this step, then report what you found or changed: {task['goal']}")
+        before = self.checkpoints.mark(state["id"])
         result = self.attempt(state, task["id"], request, min(TASK_STEPS, self.left(state) - VERIFY_RESERVE),
                               writes=task["writes"], think=mode["think"], notes=self.notes(state, set(task["depends"])))
         if result["status"] == "failed":
@@ -428,12 +461,34 @@ class Orchestrator:
             self.last = result
             state.update(phase="done", outcome=result["status"])
             return
-        if result["status"] == "model_finished_unverified":
-            task.update(status="done", report=(result["answer"] or "")[:REPORT_LIMIT],
+        if result["status"] == "limit_exceeded":
+            self.last = result
+            state.update(phase="done", outcome=result["status"])
+            return
+        evidence = self.evidence(state, result, before)
+        problem = None
+        if result["status"] != "model_finished_unverified":
+            problem = result["status"]
+        elif task["writes"] and state["contract"]["allow_write"] and not evidence["files_changed"]:
+            problem = "the step was meant to edit and changed no file"
+        elif not evidence["tool_results"]:
+            problem = "nothing was observed: the step called no tool successfully, so its report rests on nothing"
+        if problem is None:
+            # Not "done": the runtime saw activity, it did not check that the goal is met. Only the final checks do.
+            task.update(status="reported", report=(result["answer"] or "")[:REPORT_LIMIT], evidence=evidence,
                         files=sorted({o["args"]["path"] for o in result["observations"]
                                       if "path" in o.get("args", {}) and "error" not in o}))
             return
+        task["problem"] = problem
         self.subdivide(state, task, result)
+
+    def evidence(self, state, result, before):
+        """What the runtime itself saw during one step."""
+        rows = self.checkpoints.db.execute("SELECT DISTINCT path FROM checkpoints WHERE mission=? AND seq>?",
+                                           (state["id"], before))
+        seen = [o for o in result["observations"] if "tool" in o and "error" not in o]
+        return {"tool_results": len(seen), "files_changed": sorted(path for (path,) in rows),
+                "commands": sorted({o["args"].get("name", "") for o in seen if o["tool"] == "commands.run"})}
 
     def subdivide(self, state, task, result):
         """A step the model could not finish is split once more; past that it is recorded as failed."""
@@ -441,7 +496,7 @@ class Orchestrator:
         if task["depth"] < MAX_DEPTH and self.left(state) > VERIFY_RESERVE + 2:
             steps = self.ask_plan(state, task["goal"], failure_report(result))
         if len(steps) < 2:
-            task.update(status="failed", report=result["status"])
+            task.update(status="failed", report="")
             return
         children = self.new_tasks(steps, task["depth"] + 1, task["id"] + "x")
         for child in children:
@@ -480,5 +535,6 @@ class Orchestrator:
         result["metrics"] = self.runner.metrics.summary(self.measured)
         result.update(run=state["id"], mode=contract["mode"], resumable=interrupted, steps_used=state["steps_used"],
                       stop_reason=state.get("stop_reason"), attempts=list(islice(state["attempts"], 100)),
-                      tasks=[{k: t[k] for k in ("id", "goal", "status", "depends")} for t in state["tasks"]])
+                      tasks=[{k: t[k] for k in ("id", "goal", "status", "depends", "evidence", "problem")}
+                             for t in state["tasks"]])
         return result

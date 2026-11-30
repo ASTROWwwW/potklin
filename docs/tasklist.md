@@ -30,7 +30,8 @@ A scripted-model test proves what the runtime does, not that a real model does b
 | 2 | Success only after completion; a run out of budget or stalled is partial even without review | tested | `tests/test_proof_binding.py` |
 | 3 | Proof replayed on the files to bring back and bound to the exact workspace state | tested | dependency folders compared by size and date; a program that ignores the lock can still write during apply, which is detected, not prevented |
 | 3 | Sandbox image pinned by identifier; only labelled Potklin containers removed | tested | |
-| 5 | Planning and bounded subdivision | tested | scripted model only; effect on success unmeasured |
+| 5 | Planning and bounded subdivision | tested | scripted model only; effect on success unmeasured. Depth: 6 steps, each split once (36 leaves at most). A step is `reported`, never verified; it needs observed activity |
+| 3 | Mission ceilings: wall-clock time and workspace growth, across resumes | tested | disk is sampled every 2 s, so overshoot is possible; space outside the workspace is not counted |
 | 6 | Repair and failure signatures | tested | scripted model only |
 | 7 | Runtime-kept record of omitted steps | tested | |
 | 7 | Structured working memory, incremental project index, context-size study | todo | |

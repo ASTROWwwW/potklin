@@ -44,6 +44,8 @@ potklin --workspace path/to/project mission "Fix the failing test" \
 | `--holdout SPEC` | criterion the model never sees, run once at the end; needs at least one `--check` (repeatable) |
 | `--rollback-on-failure` | undo the file writes on any outcome other than `verified`, `partially_verified`, `checks_passed_non_discriminating` or `model_finished_unverified`, including Ctrl+C |
 | `--mode MODE` | `standard` (default): one attempt. `auto`: one attempt, then a plan and repairs only if it fails. `deep`: plan first, with thinking. `fast`: one short attempt |
+| `--max-minutes N` | wall-clock ceiling of the whole mission, kept across resumes; default 60. Past it nothing more runs, verification included |
+| `--max-disk-mb N` | how much the workspace may grow before the mission is stopped; default 2048. Measured every 2 s while a command runs, so a fast writer can overshoot it |
 | `--steps N` | model replies for the whole run. Default: 20 (`standard`), 8 (`fast`), 50 (`auto`, `deep`) |
 | `--isolate` | work on a copy of the workspace; see [Isolated missions](#isolated-missions) |
 | `--sandbox IMAGE` | run the declared commands in this local Docker image; implies `--isolate` |
@@ -82,7 +84,7 @@ potklin --workspace path/to/project mission "Fix the failing test" --profile ~/p
 ```
 
 Allowed keys: `mods`, `only`, `protect`, `check`, `holdout`, `commands`, `steps`, `command_timeout`,
-`rollback_on_failure`, `review`, `mode`, `isolate`, `sandbox`. A profile cannot grant a permission: `--allow-write`, `--allow-delete` and
+`rollback_on_failure`, `review`, `mode`, `isolate`, `sandbox`, `max_minutes`, `max_disk_mb`. A profile cannot grant a permission: `--allow-write`, `--allow-delete` and
 `--allow-exec` exist only on the command line. Lists given on the command line are added to the profile's; a single value
 on the command line wins. Declare commands either in the profile or with `--commands`, not both.
 
@@ -90,8 +92,10 @@ on the command line wins. Declare commands either in the profile or with `--comm
 
 In `auto`, a task that succeeds directly costs no extra model call. After a failed attempt the model is asked for a
 plan of at most six steps. A plan is accepted only if it is acyclic and has no repeated goal, and it orders work
-without granting anything: a step can only have fewer permissions than the mission. A step the model cannot finish is
-split once. All steps share one diff, one rollback, one baseline and one fingerprint of the protected files. What a
+without granting anything: a step can only have fewer permissions than the mission. A step is never marked done: at best it is
+`reported`, which needs something the runtime saw (a successful tool call, and a changed file for a step meant to edit).
+A report with nothing behind it counts as unmet. Only the final checks decide success. A step the model cannot finish
+is split once, so a plan has at most two levels and 36 leaf steps, within the step budget. All steps share one diff, one rollback, one baseline and one fingerprint of the protected files. What a
 step reports is passed on as the model's claim, not as a fact. The run stops when the same failure appears twice, when
 the budget is spent, or after two repairs. A failed holdout is never retried, because retrying would leak it.
 
