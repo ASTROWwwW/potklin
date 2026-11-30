@@ -474,10 +474,13 @@ class Orchestrator:
             return
         criteria = coverage.generate(Timed(self.planner, self.runner.metrics, "specify"), found, wanted)
         state["steps_used"] += criteria["model_calls"]
-        criteria["baseline"] = coverage.execute(criteria["cases"], self.run_python)
+        criteria, baseline = coverage.drop_shape_conflicts(
+            criteria, coverage.execute(criteria["cases"], self.run_python))
+        criteria["baseline"] = baseline
         state["criteria"] = criteria
         self.decide(state, "baseline", f"{len(criteria['cases'])} independent cases for {len(wanted)} requirements",
-                    f"{criteria['rejected']} ill-formed, {len(criteria['contested'])} contested requirements")
+                    f"{criteria['rejected']} ill-formed, {criteria['unconfirmed']} unconfirmed, "
+                    f"{criteria['shape_dropped']} of another shape, {len(criteria['contested'])} contested requirements")
 
     def cover(self, state, result):
         """Run the criteria on what the mission produced. They can only lower the verdict."""

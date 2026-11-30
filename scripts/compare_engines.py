@@ -21,6 +21,8 @@ from scripts.agent_eval import SUITES, TASKS
 
 HERE = Path(__file__).resolve().parents[1]
 MODES = ("standard", "auto", "deep")
+# Each extra runs as its own configuration next to the plain mode, so its effect is a paired difference.
+EXTRAS = {"skills": ["--skills"], "coverage": ["--coverage"], "memory": ["--memory-notes"]}
 
 
 def revision(root):
@@ -29,9 +31,15 @@ def revision(root):
     return run.stdout.strip() + ("+local changes" if dirty.stdout.strip() else "")
 
 
-def configurations(baseline):
+def configurations(baseline, extras=(), extra_mode="standard", notes=None):
     configs = [("rc2", Path(baseline).resolve(), [])] if baseline else []
-    return configs + [(mode, HERE, ["--mode", mode]) for mode in MODES]
+    configs += [(mode, HERE, ["--mode", mode]) for mode in MODES]
+    for extra in extras:
+        if extra == "memory" and not notes:
+            raise ValueError("the memory comparison needs --memory-notes written independently of the tasks")
+        flags = EXTRAS[extra] + ([str(Path(notes).resolve())] if extra == "memory" else [])
+        configs.append((f"{extra_mode}+{extra}", HERE, ["--mode", extra_mode, *flags]))
+    return configs
 
 
 def rotated(items, turn):
@@ -70,7 +78,10 @@ def summarise(rows):
     for label in labels:
         own = [r for r in valid if r["config"] == label]
         solved = [r["seconds"] for r in own if r["oracle"]]
-        table[label] = {"runs": len(own), "invalid": sum(r["config"] == label and not r["valid"] for r in rows),
+        proven = [r["seconds"] for r in own if r["oracle"] and r["verified"]]
+        table[label] = {"median_seconds_to_correct_verified": median(proven) if proven else None,
+                        "tokens": sum(r.get("prompt_tokens", 0) + r.get("output_tokens", 0) for r in own) or None,
+                        "runs": len(own), "invalid": sum(r["config"] == label and not r["valid"] for r in rows),
                         "correct": sum(r["oracle"] for r in own),
                         "correct_and_verified": sum(r["oracle"] and r["verified"] for r in own),
                         "false_proofs": sum(r["false_proof"] for r in own),
@@ -99,6 +110,9 @@ def main():
     parser.add_argument("--variants", nargs="+", type=int, default=[7, 31])
     parser.add_argument("--steps", type=int, default=25)
     parser.add_argument("--context", type=int, default=24576)
+    parser.add_argument("--extras", nargs="*", choices=list(EXTRAS), default=[])
+    parser.add_argument("--extra-mode", choices=MODES, default="standard")
+    parser.add_argument("--memory-notes")
     parser.add_argument("--cell-timeout", type=int, default=1800)
     parser.add_argument("--out", required=True)
     parser.add_argument("--allow-busy", action="store_true",
@@ -108,7 +122,7 @@ def main():
     tags = {m["name"]: m.get("digest") for m in model.request("/api/tags")["models"]}
     if args.model not in tags:
         parser.error("model is not installed: " + args.model)
-    configs = configurations(args.baseline)
+    configs = configurations(args.baseline, args.extras, args.extra_mode, args.memory_notes)
     manifest = {"manifest": True, "model": args.model, "digest": tags[args.model], "steps": args.steps,
                 "context": args.context, "revisions": {label: revision(root) for label, root, _ in configs},
                 "platform": platform.platform(), "start": resources.sample(2), "time": time.time()}

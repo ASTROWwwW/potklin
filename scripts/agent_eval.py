@@ -11,7 +11,8 @@ import tempfile
 import time
 from pathlib import Path
 from potklin import resources
-from potklin.app import assemble
+from potklin.app import assemble, guidance, project_scope
+from potklin.memory import Memory
 from potklin.orchestrator import Contract
 from potklin.core import Journal
 from potklin.execution import CommandSet
@@ -190,11 +191,18 @@ def run_one(name, variant, model, args, workdir):
         only = task["scope"] if getattr(args, "guarded", False) else ()
         if getattr(args, "mode", None):
             # The same total of model replies in every mode, planning included.
+            mods = ["coding", "commands", "filesystem"]
+            if getattr(args, "memory_notes", None):
+                # Notes written apart from the tasks they are evaluated on; without them memory has nothing to recall.
+                for note in json.loads(Path(args.memory_notes).read_text(encoding="utf-8")).get(name, []):
+                    Memory(journal.db).add("evaluation notes", note, "project", project_scope(root))
+            advice, _ = guidance(journal, root, task["request"], mods, [] if getattr(args, "skills", False) else None,
+                                 bool(getattr(args, "memory_notes", None)))
             orchestrator = assemble(model, journal, root, commands, context)
             result = orchestrator.start(Contract(
-                task["request"], ["coding", "commands", "filesystem"], args.mode, args.steps, args.think,
-                allow_write=True, only=list(only), protect=list(task["protect"]), checks=["command:test"],
-                review=getattr(args, "review", False)))
+                task["request"], mods, args.mode, args.steps, args.think, allow_write=True, only=list(only),
+                protect=list(task["protect"]), checks=["command:test"], review=getattr(args, "review", False),
+                guidance=advice, coverage=getattr(args, "coverage", False)))
         else:
             runner = MissionRunner(build_registry(root, commands), journal, model, Workspace(root), commands,
                                    context_budget=(context - 6000) * 2)
@@ -212,6 +220,9 @@ def run_one(name, variant, model, args, workdir):
            "seconds": round(time.monotonic() - started, 1), "changes": result["changes"], "error": result["error"],
            "outcome": result["outcome"], "mode": getattr(args, "mode", None),
            "model_calls": result["metrics"]["model_calls"], "by_kind": result["metrics"]["by_kind"],
+           "prompt_tokens": sum(k.get("prompt_tokens", 0) for k in result["metrics"]["by_kind"].values()),
+           "output_tokens": sum(k.get("output_tokens", 0) for k in result["metrics"]["by_kind"].values()),
+           "coverage": result["verdict"].get("coverage", {}).get("status"),
            "verification_seconds": result["metrics"]["verification_seconds"],
            "attempts": [a["task"] for a in result.get("attempts", [])]}
     if args.trace and not (oracle and not row["false_proof"]):
@@ -233,6 +244,9 @@ def main():
     parser.add_argument("--trace", action="store_true", help="include observations of failed runs")
     parser.add_argument("--min-pass", type=float, default=1.0)
     parser.add_argument("--mode", choices=["standard", "auto", "deep"], help="run through the orchestrator")
+    parser.add_argument("--skills", action="store_true", help="with --mode: load the matching skills")
+    parser.add_argument("--coverage", action="store_true", help="with --mode: require requirement coverage")
+    parser.add_argument("--memory-notes", help="with --mode: JSON {task: [notes]} written independently of the tasks")
     parser.add_argument("--allow-busy", action="store_true", help="measure even on a saturated machine")
     args = parser.parse_args()
     args.tasks = args.tasks or SUITES[args.suite]

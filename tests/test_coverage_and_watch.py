@@ -16,7 +16,7 @@ from potklin.orchestrator import Contract
 from potklin.watchdog import ResourceSuspend, Watchdog
 from tests import test_agent as base
 from tests.test_agent import DONE, Script, call
-from tests.test_coverage import STRICT, VERSION, case
+from tests.test_coverage import STRICT, VERSION, Confirming, case
 from tests.test_measure import Stream
 from tests.test_staging import read_all
 
@@ -53,7 +53,7 @@ class Base(unittest.TestCase):
 
 class CoverageThroughTheRuntime(Base):
     def run_covered(self, version, **options):
-        model = Script(*SPEC, *writing(version))
+        model = Confirming(*SPEC, *writing(version))
         return model, self.orchestrator(model).start(self.contract(coverage=True, **options))
 
     def test_without_coverage_the_weak_solution_is_verified_and_says_nothing_was_assessed(self):
@@ -71,13 +71,13 @@ class CoverageThroughTheRuntime(Base):
         _, result = self.run_covered(STRICT)
         self.assertEqual((result["status"], result["verdict"]["coverage"]["status"]), ("verified", "passed"),
                          result["verdict"]["coverage"])
-        self.assertEqual(result["metrics"]["by_kind"]["specify"]["calls"], 2)
-        self.assertEqual(result["steps_used"], 5)
+        self.assertEqual(result["metrics"]["by_kind"]["specify"]["calls"], 3)
+        self.assertEqual(result["steps_used"], 6)
 
     def test_criteria_exist_before_the_agent_acts_and_it_never_sees_them(self):
         model, result = self.run_covered(STRICT)
         self.assertIn("never see", model.prompts[0][0]["content"])
-        executor = json.dumps(model.prompts[2:])
+        executor = json.dumps(model.prompts[3:])
         for secret in ("10.2", "-3.14", "3.14?"):
             self.assertNotIn(secret, executor)
         kept = self.orchestrator(Script()).store.load(result["run"])
@@ -85,7 +85,7 @@ class CoverageThroughTheRuntime(Base):
         self.assertEqual([p.name for p in self.root.rglob("*criteria*")], [])
 
     def test_a_failed_criterion_is_final_and_never_rolls_work_back(self):
-        model = Script(*SPEC, *writing(VERSION))
+        model = Confirming(*SPEC, *writing(VERSION))
         result = self.orchestrator(model).start(self.contract(coverage=True, mode="auto", rollback_on_failure=True))
         self.assertEqual(([a["task"] for a in result["attempts"]], result["rollback"], model.replies),
                          (["direct"], None, []))
@@ -180,7 +180,7 @@ class CommandLine(Base):
 
     def test_coverage_blocks_an_isolated_result_from_being_applied(self):
         before = read_all(self.root)
-        code, result = self.cli(Script(*SPEC, *writing(VERSION)), "--coverage", "--isolate")
+        code, result = self.cli(Confirming(*SPEC, *writing(VERSION)), "--coverage", "--isolate")
         self.assertEqual((code, result["status"], result["stage"]["applied"], result["stage"]["pending"]),
                          (1, "requirements_failed", [], True))
         self.assertEqual(read_all(self.root), before)
