@@ -50,6 +50,8 @@ class CommandSet:
         if not isinstance(commands, dict) or not 1 <= len(commands) <= 32:
             raise ValueError("commands must be an object with 1..32 entries")
         self._commands = {name: self._resolve(name, argv) for name, argv in commands.items()}
+        # As written, before resolution: this is what identifies a command set from one run to the next.
+        self.declared = {name: list(argv) for name, argv in commands.items()}
 
     def _resolve(self, name, argv):
         if not NAME.fullmatch(name):

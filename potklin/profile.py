@@ -9,7 +9,7 @@ from pathlib import Path
 LISTS = ("mods", "only", "protect", "check", "holdout")
 NUMBERS = ("steps", "command_timeout")
 FLAGS = ("rollback_on_failure", "review", "isolate")
-STRINGS = ("sandbox",)
+STRINGS = ("sandbox", "mode")
 ALLOWED = (*LISTS, *NUMBERS, *FLAGS, *STRINGS, "commands")
 
 

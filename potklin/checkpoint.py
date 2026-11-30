@@ -137,8 +137,13 @@ class Checkpoints:
         text = "\n".join(chunks)
         return text if len(text) <= limit else text[:limit] + "\n[diff truncated]"
 
-    def _pending(self, mission):
-        rows = self.db.execute("SELECT root,path,before,mode,new_dirs,after,done FROM checkpoints WHERE mission=? ORDER BY seq", (mission,)).fetchall()
+    def mark(self, mission):
+        """A point in a mission that a later rollback can return to."""
+        return self.db.execute("SELECT COALESCE(MAX(seq),0) FROM checkpoints WHERE mission=?", (mission,)).fetchone()[0]
+
+    def _pending(self, mission, since=0):
+        rows = self.db.execute("SELECT root,path,before,mode,new_dirs,after,done FROM checkpoints WHERE mission=? AND seq>? ORDER BY seq",
+                               (mission, since)).fetchall()
         if not rows:
             return None, [], set()
         workspace = Workspace(rows[0][0])
@@ -155,9 +160,9 @@ class Checkpoints:
             item["current"] = state(workspace, item["path"])
         return workspace, list(items.values()), new_dirs
 
-    def rollback(self, mission, force=False):
+    def rollback(self, mission, force=False, since=0):
         """All or nothing unless forced: a file edited after the mission blocks the whole rollback."""
-        workspace, items, new_dirs = self._pending(mission)
+        workspace, items, new_dirs = self._pending(mission, since)
         if workspace is None:
             raise ValueError("no checkpoint for this mission")
         key = keyer(workspace.root)
@@ -227,7 +232,7 @@ class Checkpoints:
         # Keep the pre-images of whatever could not be restored: they may be the only copy.
         for item in items:
             if item["path"] not in unrestored:
-                self.db.executemany("DELETE FROM checkpoints WHERE mission=? AND path=?",
-                                    [(mission, path) for path in item["paths"]])
+                self.db.executemany("DELETE FROM checkpoints WHERE mission=? AND path=? AND seq>?",
+                                    [(mission, path, since) for path in item["paths"]])
         self.db.commit()
         return {"restored": sorted(restored), "conflicts": conflicts, "unrestored": sorted(unrestored)}

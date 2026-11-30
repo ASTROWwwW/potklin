@@ -3,7 +3,7 @@ import json
 import subprocess
 import time
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from . import checks as acceptance
 from . import tree, verdict
 from .checkpoint import Checkpoints, keyer
@@ -28,6 +28,7 @@ REVIEW = (
 )
 TOOL_ERRORS = (ValueError, PermissionError, OSError, UnicodeError, subprocess.SubprocessError)
 
+LEDGER_LIMIT = 3000
 CALLS_PER_REPLY = 4
 COMMAND_DESCRIPTION = "Run one user-declared command by name and return its exit code and output. Available names: "
 HISTORY_ARGUMENT_LIMIT = 2000
@@ -60,6 +61,26 @@ def size(message):
     return len(json.dumps(message, ensure_ascii=False))
 
 
+def ledger(observations, limit):
+    """What the dropped steps did, from the runtime's own records. Changes and errors outlive plain reads."""
+    lines = []
+    for number, o in enumerate(observations):
+        tool = o.get("tool")
+        if tool is None:
+            continue
+        shown = {k: short(str(v), 60) for k, v in o.get("args", {}).items() if k in ("path", "source", "destination", "query", "name")}
+        weight = 0 if "error" in o or tool in FILE_WRITES or tool == "commands.run" else 1
+        lines.append((weight, number, f"- {tool} {json.dumps(shown, ensure_ascii=False)} -> {o.get('error', 'ok')}"))
+    kept, used = [], 0
+    for weight, number, line in sorted(lines, key=lambda x: (x[0], -x[1])):
+        if used + len(line) <= limit:
+            used += len(line) + 1
+            kept.append((number, line))
+    if not kept:
+        return ""
+    return "Record of earlier steps (kept by the runtime, results omitted):\n" + "\n".join(line for _, line in sorted(kept))
+
+
 def render(observation):
     data = observation.get("data", "")
     if observation.get("truncated"):
@@ -72,6 +93,19 @@ def render(observation):
     return data
 
 
+@dataclass
+class Carry:
+    """What several runs of one mission share, so a later run cannot re-baseline what an earlier one changed."""
+    mission: str
+    baseline: list
+    guarded: dict
+    writes: int = 0
+    integrity: tuple = ()
+    notes: str = ""
+    # Commands kept for the holdout, also in the runs that carry no holdout.
+    hidden: frozenset = frozenset()
+
+
 class MissionRunner:
     def __init__(self, registry, journal, model, workspace=None, commands=None, on_event=None, context_budget=CONTEXT_BUDGET):
         self.registry, self.journal, self.model = registry, journal, model
@@ -80,7 +114,7 @@ class MissionRunner:
         self.on_event = on_event or (lambda *a: None)
 
     def run(self, request, mods, max_steps=6, think=False, allow_write=False, checks=(), protect=(), rollback_on_failure=False,
-            allow_delete=False, only=(), holdout=(), review=False):
+            allow_delete=False, only=(), holdout=(), review=False, carry=None):
         if not isinstance(max_steps, int) or not 1 <= max_steps <= MAX_STEPS:
             raise ValueError(f"max_steps must be 1..{MAX_STEPS}")
         if not isinstance(request, str) or not request.strip() or len(request) > 8000:
@@ -95,8 +129,12 @@ class MissionRunner:
             acceptance.validate(checks + holdout, self.workspace, self.commands)
         # A command reserved for holdout stays out of the model's reach.
         hidden = {c.target for c in holdout if c.kind == "command"} - {c.target for c in checks if c.kind == "command"}
+        if carry is not None:
+            hidden |= carry.hidden
         visible = [n for n in self.commands.names if n not in hidden] if self.commands is not None else []
         guarded = acceptance.fingerprint(self.workspace.root, protect) if protect else {}
+        if carry is not None:
+            guarded = carry.guarded
         unmatched = [p for p in protect if not any(acceptance.matches(name, [p]) for name in guarded)]
         if unmatched:
             raise ValueError("protect patterns match no file: " + ", ".join(unmatched))
@@ -109,8 +147,11 @@ class MissionRunner:
                    if not t.side_effect or n in writes or (n == "commands.run" and visible)}
         if "commands.run" in allowed:
             allowed["commands.run"] = replace(allowed["commands.run"], description=COMMAND_DESCRIPTION + ", ".join(visible))
-        run = _Run(self, uuid.uuid4().hex, request, set(mods), allowed, checks, tuple(protect), guarded, tuple(only))
+        identifier = carry.mission if carry is not None else uuid.uuid4().hex
+        run = _Run(self, identifier, request, set(mods), allowed, checks, tuple(protect), guarded, tuple(only))
         run.holdout, run.visible_commands = holdout, visible
+        if carry is not None:
+            run.carry, run.writes, run.version = carry, carry.writes, carry.writes
         run.review_pending = run.review_requested = review
         return run.execute(max_steps, think, rollback_on_failure)
 
@@ -141,6 +182,8 @@ class _Run:
         self.review_done = False
         self.verification_effects = set()
         self.tracking_note = None
+        self.carry = None
+        self.replies = 0
 
     def execute(self, max_steps, think, rollback_on_failure):
         try:
@@ -158,7 +201,7 @@ class _Run:
         self.runner.on_event("started", self.mission)
         status, answer, error, final, baseline, started = "budget_exhausted", None, None, [], [], None
         try:
-            baseline = self.evaluate(self.checks)
+            baseline = self.evaluate(self.checks) if self.carry is None else self.carry.baseline
             started = self.snapshot()
             for _ in range(max_steps):
                 status_after, answer_after = self.step(think)
@@ -203,6 +246,7 @@ class _Run:
         return {"mission": self.mission, **result, "answer": answer, "error": error,
                 "checks": final, "holdout": held, "protected_changes": tampered, "changes": changes, "diff": diff,
                 "untracked_changes": untracked, "tracking_note": self.tracking_note, "rollback": rollback,
+                "replies": self.replies, "writes": self.writes,
                 "observations": self.observations, "seconds": time.monotonic() - start}
 
     def measure(self, checks):
@@ -242,7 +286,7 @@ class _Run:
         return {kind: [p for p in paths if key(p) not in ours] for kind, paths in tree.changes(started, now).items()}
 
     def integrity(self, untracked):
-        issues = []
+        issues = list(self.carry.integrity) if self.carry is not None else []
         if self.verification_effects:
             issues.append("verification changed existing files: " + short(", ".join(sorted(self.verification_effects)), 300))
         if untracked:
@@ -275,6 +319,7 @@ class _Run:
 
     def step(self, think):
         """One model reply. Returns (final status or None, answer or None)."""
+        self.replies += 1
         try:
             reply = self.runner.model.chat(self.messages(), think=think, tools=self.schemas(),
                                            tokens=8192 if think else 4096 if "files.create" in self.allowed else 1024)
@@ -415,8 +460,11 @@ class _Run:
             self.seen = {k: v for k, v in self.seen.items() if v not in dropped}
             self.omitted += 1
         turns = self.turns[self.omitted:]
+        if self.carry is not None and self.carry.notes:
+            task += "\n" + self.carry.notes
         if self.omitted:
             task += f"\n{self.omitted} earlier steps were omitted to save space; call tools again if you need their results."
+            task += "\n" + ledger(self.observations[:turns[0][1][0][2]], min(LEDGER_LIMIT, budget // 8))
         messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": task}]
         results = [render(o) for o in self.observations]
         first = turns[0][1][0][2] if turns else len(results)
@@ -452,6 +500,9 @@ class _Run:
 
     def invoke(self, name, args):
         tool = self.allowed[name]
+        if name == "commands.run":
+            # Written before it starts: if the run dies now, nobody knows how far the command got.
+            self.runner.journal.append(self.mission, "command_started", {})
         if name == "commands.run" and args.get("name") not in self.visible_commands:
             raise ValueError("unknown command; available: " + ", ".join(self.visible_commands))
         source = HASH_SOURCE.get(name)

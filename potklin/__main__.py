@@ -21,6 +21,7 @@ from .manifests import MANIFESTS
 from .mission import MissionRunner
 from .mods import Workspace, build_registry
 from .ollama import Ollama
+from .orchestrator import MODES, Contract, Orchestrator, RunStore
 from .router import route
 from .staging import Stage
 
@@ -45,7 +46,10 @@ def parser():
     mission.add_argument("request")
     mission.add_argument("--profile", help="JSON scope kept outside the workspace: only, protect, check, holdout, commands...")
     mission.add_argument("--mods", nargs="+", choices=ALL_MODS, help="default: filesystem coding")
-    mission.add_argument("--steps", type=int, help="default: 20")
+    mission.add_argument("--mode", choices=list(MODES),
+                         help="standard (default): one attempt. auto: plan and repair only after a failure. "
+                              "deep: plan first. fast: short attempt")
+    mission.add_argument("--steps", type=int, help="model replies for the whole run; the default depends on the mode")
     mission.add_argument("--think", action="store_true")
     mission.add_argument("--review", action=argparse.BooleanOptionalAction,
                         help="once checks pass, ask the model to recheck every stated requirement (default: on)")
@@ -67,6 +71,17 @@ def parser():
     mission.add_argument("--sandbox-memory", default="2g")
     mission.add_argument("--sandbox-cpus", type=float, default=2.0)
     mission.add_argument("--sandbox-readonly", action="store_true", help="mount the workspace read-only for commands")
+    resume = sub.add_parser("resume", help="continue an interrupted run after checking the workspace")
+    resume.add_argument("run")
+    resume.add_argument("--allow-write", action="store_true")
+    resume.add_argument("--allow-delete", action="store_true")
+    resume.add_argument("--allow-exec", action="store_true")
+    resume.add_argument("--commands", help="the same command file the run started with")
+    resume.add_argument("--profile", help="the same profile, when it declared the commands")
+    resume.add_argument("--command-timeout", type=int, default=120)
+    resume.add_argument("--accept-changes", action="store_true",
+                        help="continue although the workspace changed or a command was interrupted")
+    sub.add_parser("runs", help="list recent runs")
     for name, text in (("apply", "bring the changes of an isolated mission back"),
                        ("discard", "delete an isolated copy and its backups"),
                        ("undo", "restore what the workspace held before an apply"),
@@ -129,7 +144,7 @@ def stage_command(a):
 
 def progress(kind, detail):
     label = {"started": "mission", "step": "tool", "rejected": "rejected reply", "checks_failed": "checks failed",
-             "review": "review"}[kind]
+             "review": "review", "task": "task"}[kind]
     print(f"[{label}] {detail}", file=sys.stderr, flush=True)
 
 
@@ -144,7 +159,10 @@ def mission_scope(a):
     unknown = sorted(set(a.mods) - set(ALL_MODS))
     if unknown:
         raise ValueError("unknown mods: " + ", ".join(unknown))
-    a.steps = a.steps if a.steps is not None else scope.get("steps", 20)
+    a.mode = a.mode or scope.get("mode", "standard")
+    if a.mode not in MODES:
+        raise ValueError("unknown mode: " + a.mode)
+    a.steps = a.steps if a.steps is not None else scope.get("steps")
     a.command_timeout = a.command_timeout if a.command_timeout is not None else scope.get("command_timeout", 120)
     a.rollback_on_failure = a.rollback_on_failure or scope.get("rollback_on_failure", False)
     a.review = a.review if a.review is not None else scope.get("review", True)
@@ -180,7 +198,9 @@ def finish_stage(stage, result, policy):
     stage.save(mission=result["mission"])
     report = {"id": stage.id, "applied": [], "conflicts": [], "refused": [], "pending": False}
     delta = stage.delta()
-    if not any(delta.values()):
+    if result.get("resumable"):
+        report.update(pending=True, folder=str(stage.tree))
+    elif not any(delta.values()):
         stage.discard()
         report["id"] = None
     elif result["verified"] and policy == "verified":
@@ -193,31 +213,20 @@ def finish_stage(stage, result, policy):
     result["stage"] = report
 
 
-def run_mission(a, journal):
-    declared = mission_scope(a)
+def check_context(a):
     if not 8192 <= a.context <= 262144:
         raise ValueError("--context must be within 8192..262144")
-    # Fail on a bad command set or an unavailable sandbox before anything is copied.
-    commands = load_commands(a, declared, a.workspace)
-    stage = Stage.create(a.workspace, staging_home(a)) if a.isolate else None
-    root = stage.tree if stage else a.workspace
-    try:
-        if stage and commands:
-            commands = load_commands(a, declared, root)
-        registry = build_registry(root, commands)
-        # About two characters of history per token left once the reply and the tool schemas are reserved.
-        budget = max(4000, min(128000, (a.context - 6000) * 2))
-        runner = MissionRunner(registry, journal, Ollama(a.model, context=a.context), Workspace(root), commands, progress, budget)
-        mods = set(a.mods) | ({"commands"} if commands else set())
-        result = runner.run(a.request, mods, a.steps, a.think, a.allow_write, a.check, a.protect, a.rollback_on_failure,
-                            a.allow_delete, a.only, a.holdout, a.review)
-        result["isolation"] = commands.isolation() if commands else None
-        if stage:
-            finish_stage(stage, result, a.apply)
-    except BaseException:
-        if stage and stage.folder.exists():
-            print(f"[stage] kept: {stage.id}", file=sys.stderr)
-        raise
+
+
+def build_orchestrator(a, journal, root, commands):
+    # About two characters of history per token left once the reply and the tool schemas are reserved.
+    budget = max(4000, min(128000, (a.context - 6000) * 2))
+    runner = MissionRunner(build_registry(root, commands), journal, Ollama(a.model, context=a.context), Workspace(root),
+                           commands, progress, budget)
+    return Orchestrator(runner, RunStore(journal.db))
+
+
+def conclude(result):
     show(result)
     if result["verified"]:
         return 0
@@ -225,6 +234,56 @@ def run_mission(a, journal):
         return 2
     # Without checks there is nothing to fail: finishing is the best available outcome.
     return 0 if result["status"] == "model_finished_unverified" else 1
+
+
+def run_mission(a, journal):
+    declared = mission_scope(a)
+    check_context(a)
+    # Fail on a bad command set or an unavailable sandbox before anything is copied.
+    commands = load_commands(a, declared, a.workspace)
+    stage = Stage.create(a.workspace, staging_home(a)) if a.isolate else None
+    root = stage.tree if stage else a.workspace
+    try:
+        if stage and commands:
+            commands = load_commands(a, declared, root)
+        sandbox = None
+        if a.sandbox:
+            sandbox = {"image": a.sandbox, "memory": a.sandbox_memory, "cpus": a.sandbox_cpus,
+                       "readonly": a.sandbox_readonly}
+        contract = Contract(a.request, sorted(set(a.mods) | ({"commands"} if commands else set())), a.mode, a.steps,
+                            a.think, a.allow_write, a.allow_delete, a.only, a.protect, a.check, a.holdout, a.review,
+                            a.rollback_on_failure, stage=stage.id if stage else None, sandbox=sandbox, apply=a.apply)
+        result = build_orchestrator(a, journal, root, commands).start(contract)
+        result["isolation"] = commands.isolation() if commands else None
+        if stage:
+            finish_stage(stage, result, a.apply)
+    except BaseException:
+        if stage and stage.folder.exists():
+            print(f"[stage] kept: {stage.id}", file=sys.stderr)
+        raise
+    return conclude(result)
+
+
+def resume_run(a, journal):
+    """Continue with the stored contract. Permissions are given again; isolation can never be dropped."""
+    check_context(a)
+    state = RunStore(journal.db).load(a.run)
+    contract = state["contract"]
+    stage = Stage.open(staging_home(a), contract["stage"]) if contract["stage"] else None
+    declared = profile.load(a.profile, a.workspace).get("commands") if a.profile else None
+    a.isolate, a.protect = stage is not None, contract["protect"]
+    box = contract["sandbox"] or {"image": None, "memory": "2g", "cpus": 2.0, "readonly": False}
+    a.sandbox, a.sandbox_memory = box["image"], box["memory"]
+    a.sandbox_cpus, a.sandbox_readonly = box["cpus"], box["readonly"]
+    root = stage.tree if stage else a.workspace
+    if state["root"] != str(Path(root).resolve()):
+        raise ValueError("this run belongs to another workspace: " + state["root"])
+    commands = load_commands(a, declared, root)
+    result = build_orchestrator(a, journal, root, commands).resume(a.run, vars(a), a.accept_changes)
+    result["isolation"] = commands.isolation() if commands else None
+    if stage:
+        finish_stage(stage, result, contract["apply"])
+    return conclude(result)
 
 
 def dispatch(a):
@@ -251,6 +310,11 @@ def dispatch(a):
     try:
         if a.command == "mission":
             return run_mission(a, journal)
+        if a.command == "resume":
+            return resume_run(a, journal)
+        if a.command == "runs":
+            show(RunStore(journal.db).list())
+            return 0
         if a.command == "rollback":
             result = Checkpoints(journal.db).rollback(a.mission, a.force)
             journal.append(a.mission, "rollback", result)
@@ -294,8 +358,8 @@ def main(argv=None):
         print(f"error: {type(error).__name__}: {error}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
-        print("interrupted. Undo the writes with: potklin rollback <mission>   (add --force only if it reports conflicts "
-              "and you accept losing later edits to those files)", file=sys.stderr)
+        print("interrupted. Continue with: potklin resume <run>   (see: potklin runs). Undo the writes with: "
+              "potklin rollback <run>   (add --force only if it reports conflicts and you accept losing later edits)", file=sys.stderr)
         return 130
 
 
