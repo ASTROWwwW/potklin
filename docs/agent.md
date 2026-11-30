@@ -111,9 +111,12 @@ original fingerprint, and rollback stops at the accepted version.
 ## Isolated missions
 
 With `--isolate` the mission works on a copy. Secrets (`.env`) are not copied. A `verified` result is brought back
-only after its checks and holdout pass again on a fresh copy of your workspace holding just the changed files, so
-evidence that depends on something left in the mission's copy is rejected. Bringing back is all or nothing, is blocked
-by any file you edited meanwhile, and keeps backups. Anything not `verified` stays aside for you to inspect.
+only after its checks and holdout pass again on a fresh copy of your workspace holding just the changed files. The
+file checks run there before any command, so a generated file cannot satisfy them, and a replay that creates or changes
+a file other than a test cache is rejected. The proof is tied to that exact state: bringing back is refused if any file
+of your workspace, any file of its dependency folders (compared by size and date) or any proposed file differs from
+what was proven. A change made while the files are being written withdraws the verdict. One Potklin at a time may write
+a workspace; other programs are not locked out. Bringing back is all or nothing and keeps backups. Anything not `verified` stays aside for you to inspect.
 `--apply never` always keeps it aside.
 
 ```sh
@@ -139,6 +142,10 @@ Potklin's containers are named `potklin-*`, labelled `io.potklin.sandbox=1`, joi
 removed after each command. Potklin never starts Docker itself: starting Docker Desktop also restarts any container
 whose restart policy asks for it.
 
+The tag is resolved once: the mission, the replay and a later resume run that image identifier, and refuse if it is
+gone. Potklin asks Docker only to inspect an image, run its own container, and remove a container that carries both its
+generated name and its label.
+
 Commands run with no network, no Linux capabilities, a read-only system, limits on memory, CPU and processes, and
 only the staged copy mounted, without `.env` or `.git`. The image is never pulled for you, and if Docker or the image
 is missing the mission refuses to start: it never falls back to your machine. Program names are resolved inside the
@@ -153,7 +160,7 @@ The exit code is 0 when the mission is verified, or when it finished and you gav
 
 | `status` | Meaning |
 |---|---|
-| `verified` | every check and holdout passes, at least one check was failing before, the requested review finished, the record of changes is intact, protected files are unchanged, and no command created or changed a file outside the file tools |
+| `verified` | the model reported completion, every check and holdout passes, at least one check was failing before, the requested review finished, the record of changes is intact, protected files are unchanged, and no command created or changed a file outside the file tools |
 | `partially_verified` | the checks pass but one of those conditions does not hold; `verdict.review` and `verdict.integrity` say which |
 | `checkpoint_failed` | the record needed for the diff and rollback failed; nothing is claimed |
 | `apply_conflict` | isolated mission: the workspace changed meanwhile, so nothing was brought back |

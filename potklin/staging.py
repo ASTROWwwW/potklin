@@ -2,11 +2,13 @@
 
 The copy isolates changes, not processes: only a sandbox stops a command from writing elsewhere.
 """
+import hashlib
 import json
 import os
 import shutil
 import stat
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from . import tree
 from .checkpoint import keyer
@@ -30,6 +32,41 @@ def is_secret(relative):
 def manifest(root):
     entries = tree.snapshot(root, UNTRACKED, MAX_COPY_FILES, MAX_COPY_BYTES)
     return {path: digest for path, digest in entries.items() if not is_secret(path)}
+
+
+def stamp(path):
+    info = path.lstat()
+    return f"stamp:{info.st_size}:{info.st_mtime_ns}"
+
+
+def dependency_stamps(root):
+    """The dependency folders are too large to compare by content, yet a proof may rest on them."""
+    return {relative: stamp(path) for relative, path in tree.walk(root, frozenset(NEVER_WALKED | {".potklin"}))
+            if HEAVY_DIRS & set(relative.split("/")[:-1])}
+
+
+def differing(before, after):
+    return sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+
+
+@contextmanager
+def workspace_lock(home, source):
+    """One Potklin at a time may prove and write a given workspace. It cannot stop other programs: apply
+    compares the files again for that."""
+    home = Path(home)
+    home.mkdir(parents=True, exist_ok=True)
+    key = os.path.normcase(str(Path(source).resolve()))
+    file = home / ("lock-" + hashlib.sha256(key.encode()).hexdigest()[:32])
+    try:
+        handle = os.open(file, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError as error:
+        raise RuntimeError(f"another potklin is writing this workspace; if it crashed, delete {file}") from error
+    try:
+        os.write(handle, str(os.getpid()).encode())
+        yield
+    finally:
+        os.close(handle)
+        file.unlink(missing_ok=True)
 
 
 def save_json(file, value):
@@ -115,9 +152,26 @@ class Stage:
             spelled.setdefault(key(name), []).append(name)
         return {other for path in paths for other in spelled.get(key(path), []) if other != path and other not in leaving}
 
-    def apply(self):
-        """Bring the stage back. All or nothing: any file edited meanwhile in the source blocks everything."""
+    def proposal(self):
+        """The content apply would give each file it touches, None for a removal."""
+        staged = manifest(self.tree)
+        delta = tree.changes(self.state["baseline"], staged)
+        return {p: staged.get(p) for p in delta["created"] + delta["modified"] + delta["deleted"]}
+
+    def apply(self, proven=None):
+        """Bring the stage back. All or nothing: any file edited meanwhile in the source blocks everything.
+
+        With `proven`, the binding of a proof, nothing at all may differ from the state it was made on.
+        """
         self.require("open")
+        if proven is not None:
+            moved = differing(proven["source"], manifest(self.source))
+            stale = differing(proven["dependencies"], dependency_stamps(self.source))
+            if moved or stale:
+                return {"applied": [], "conflicts": sorted(moved + stale), "refused": []}
+            swapped = differing(proven["delta"], self.proposal())
+            if swapped:
+                return {"applied": [], "conflicts": [], "refused": swapped}
         baseline, staged = self.state["baseline"], manifest(self.tree)
         current = manifest(self.source)
         delta = tree.changes(baseline, staged)
@@ -142,7 +196,14 @@ class Stage:
             restored = self.recover()
             raise OSError(f"apply failed and was undone ({restored}): {error}") from error
         self.save(phase="applied")
-        return {"applied": paths, "conflicts": [], "refused": []}
+        outcome = {"applied": paths, "conflicts": [], "refused": []}
+        if proven is not None:
+            expected = {**proven["source"], **proven["delta"]}
+            expected = {path: content for path, content in expected.items() if content is not None}
+            outcome["changed_during_apply"] = sorted(
+                differing(expected, manifest(self.source))
+                + differing(proven["dependencies"], dependency_stamps(self.source)))
+        return outcome
 
     def record(self, paths, before, after):
         """Back up every original before the first write, so an interrupted apply can be undone."""

@@ -25,7 +25,8 @@ from .mods import Workspace, build_registry
 from .ollama import Ollama
 from .orchestrator import MODES, Contract, Orchestrator, RunStore
 from .router import route
-from .staging import Stage
+from .proof import prove
+from .staging import Stage, workspace_lock
 
 DEFAULT_MODEL = "huihui_ai/Qwen3.6-abliterated:35b-a3b"
 DEFAULT_MODS = ["filesystem", "coding"]
@@ -135,6 +136,11 @@ def staging_home(a):
 
 def stage_command(a):
     stage = Stage.open(staging_home(a), a.stage)
+    with workspace_lock(staging_home(a), stage.source):
+        return act_on_stage(a, stage)
+
+
+def act_on_stage(a, stage):
     if a.command == "discard":
         stage.discard(a.force)
         show({"discarded": a.stage})
@@ -195,21 +201,17 @@ def load_commands(a, declared, root):
             if any(isinstance(x, str) and source in os.path.normcase(x) for x in argv[1:]):
                 raise ValueError("with --isolate, commands must use relative paths: an absolute one would leave the staged copy")
     sandbox = DockerSandbox(a.sandbox, a.sandbox_memory, a.sandbox_cpus, readonly_workspace=a.sandbox_readonly,
-                            root=a.workspace) if a.sandbox else None
+                            root=a.workspace, pin=getattr(a, "sandbox_pin", None)) if a.sandbox else None
     if sandbox:
+        # The copy, the rehearsal and a later resume run this image, whatever the tag points to by then.
+        a.sandbox_pin = sandbox.image_id
         sandbox.protected = tuple(p for p in a.protect if not set("*?") & set(p))
     return CommandSet(root, declared, a.command_timeout, sandbox)
 
 
-def rehearse(stage, contract, commands_for):
-    """The checks that a fresh copy holding only the changes to bring back does not pass."""
-    trial = stage.rehearse()
-    try:
-        specs = [acceptance.parse(c) for c in contract.checks + contract.holdout]
-        results = acceptance.evaluate(specs, Workspace(trial.tree), commands_for(trial.tree))
-        return [r["check"] for r in results if not r["passed"]]
-    finally:
-        trial.discard()
+def withdraw(result, status, reason):
+    result.update(status=status, outcome="blocked" if status == "apply_conflict" else "partial", verified=False)
+    result["verdict"]["integrity"].append(reason[:500])
 
 
 def finish_stage(stage, result, policy, contract, commands_for):
@@ -217,30 +219,33 @@ def finish_stage(stage, result, policy, contract, commands_for):
     stage.save(mission=result["mission"])
     report = {"id": stage.id, "applied": [], "conflicts": [], "refused": [], "pending": False}
     delta = stage.delta()
-    doubt = ""
-    if result["verified"]:
-        # Also with nothing to bring back: the proof may rest entirely on what would stay in the copy.
-        try:
-            failing = rehearse(stage, contract, commands_for)
-            if failing:
-                doubt = "on a fresh copy holding only the changes to bring back, these checks fail: " + ", ".join(failing)
-        except (OSError, RuntimeError, ValueError) as error:
-            doubt = f"the checks could not be replayed on a fresh copy: {type(error).__name__}: {error}"
-        if doubt:
-            result.update(status="partially_verified", outcome="partial", verified=False)
-            result["verdict"]["integrity"].append(doubt[:400])
-    if result.get("resumable"):
-        report.update(pending=True, folder=str(stage.tree))
-    elif not any(delta.values()) and not doubt:
-        stage.discard()
-        report["id"] = None
-    elif result["verified"] and policy == "verified":
-        report.update(stage.apply())
-        if report["conflicts"] or report["refused"]:
-            report["pending"] = True
-            result.update(status="apply_conflict", outcome="blocked", verified=False)
-    else:
-        report.update(pending=True, delta=delta, folder=str(stage.tree))
+    with workspace_lock(stage.folder.parent, stage.source):
+        doubts, binding = [], None
+        if result["verified"]:
+            # Also with nothing to bring back: the proof may rest entirely on what would stay in the copy.
+            try:
+                specs = [acceptance.parse(c) for c in contract.checks + contract.holdout]
+                doubts, binding = prove(stage, specs, commands_for)
+            except (OSError, RuntimeError, ValueError) as error:
+                doubts = [f"the checks could not be replayed on a fresh copy: {type(error).__name__}: {error}"]
+            for doubt in doubts:
+                withdraw(result, "partially_verified", doubt)
+        if result.get("resumable"):
+            report.update(pending=True, folder=str(stage.tree))
+        elif not any(delta.values()) and not doubts:
+            stage.discard()
+            report["id"] = None
+        elif result["verified"] and policy == "verified":
+            report.update(stage.apply(binding))
+            if report["conflicts"] or report["refused"]:
+                report["pending"] = True
+                withdraw(result, "apply_conflict", "the files are no longer the ones the proof was made on: "
+                         + ", ".join(report["conflicts"] + report["refused"]))
+            elif report["changed_during_apply"]:
+                withdraw(result, "partially_verified", "the workspace changed while the result was brought back: "
+                         + ", ".join(report["changed_during_apply"]))
+        else:
+            report.update(pending=True, delta=delta, folder=str(stage.tree))
     result["stage"] = report
 
 
@@ -282,8 +287,8 @@ def run_mission(a, journal):
             commands = load_commands(a, declared, root)
         sandbox = None
         if a.sandbox:
-            sandbox = {"image": a.sandbox, "memory": a.sandbox_memory, "cpus": a.sandbox_cpus,
-                       "readonly": a.sandbox_readonly}
+            sandbox = {"image": a.sandbox, "image_id": a.sandbox_pin, "memory": a.sandbox_memory,
+                       "cpus": a.sandbox_cpus, "readonly": a.sandbox_readonly}
         contract = Contract(a.request, sorted(set(a.mods) | ({"commands"} if commands else set())), a.mode, a.steps,
                             a.think, a.allow_write, a.allow_delete, a.only, a.protect, a.check, a.holdout, a.review,
                             a.rollback_on_failure, stage=stage.id if stage else None, sandbox=sandbox, apply=a.apply)
@@ -307,7 +312,9 @@ def resume_run(a, journal):
     declared = profile.load(a.profile, a.workspace).get("commands") if a.profile else None
     a.isolate, a.protect = stage is not None, contract["protect"]
     box = contract["sandbox"] or {"image": None, "memory": "2g", "cpus": 2.0, "readonly": False}
-    a.sandbox, a.sandbox_memory = box["image"], box["memory"]
+    a.sandbox, a.sandbox_memory, a.sandbox_pin = box["image"], box["memory"], box.get("image_id")
+    if box["image"] and not a.sandbox_pin:
+        raise PermissionError("this run did not record which image it used; start a new one")
     a.sandbox_cpus, a.sandbox_readonly = box["cpus"], box["readonly"]
     root = stage.tree if stage else a.workspace
     if state["root"] != str(Path(root).resolve()):

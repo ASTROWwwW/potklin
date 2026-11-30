@@ -11,6 +11,7 @@ from .tree import walk
 
 LIMIT = re.compile(r"[1-9]\d{0,5}[mg]")
 LABEL = "io.potklin.sandbox=1"
+CONTAINER = re.compile(r"potklin-[0-9a-f]{32}")
 MAX_FILE_BYTES = 536_870_912
 HOST_WARNING = ("commands run directly on this machine with your user's file, network and process access; "
                 "this is not isolation")
@@ -21,7 +22,8 @@ def host_report():
 
 
 class DockerSandbox:
-    def __init__(self, image, memory="2g", cpus=2.0, pids=256, readonly_workspace=False, program=None, root=None):
+    def __init__(self, image, memory="2g", cpus=2.0, pids=256, readonly_workspace=False, program=None, root=None,
+                 pin=None):
         if not isinstance(image, str) or not image or image.startswith("-") or any(c.isspace() for c in image):
             raise ValueError("invalid sandbox image")
         if not LIMIT.fullmatch(memory) or not 0.1 <= cpus <= 64 or not 16 <= pids <= 4096:
@@ -29,11 +31,15 @@ class DockerSandbox:
         self.image, self.memory, self.cpus, self.pids = image, memory, cpus, pids
         self.readonly_workspace, self.protected, self.checked = readonly_workspace, (), set()
         self.program = program or find_program("docker", root)
-        found = self.docker("image", "inspect", "--format", "{{.Id}}", image)
+        found = self.docker("image", "inspect", "--format", "{{.Id}}", pin or image)
+        if pin and (found.returncode or found.stdout.strip() != pin):
+            raise RuntimeError(f"sandbox unavailable: the image this run started with ({pin}) is gone")
         if found.returncode:
             raise RuntimeError(f"sandbox unavailable: {found.stderr.strip()[:300] or 'docker failed'}. "
                                f"Start Docker and pull the image yourself: docker pull {image}")
         self.image_id = found.stdout.strip()
+        if not self.image_id.startswith("sha256:"):
+            raise RuntimeError("sandbox unavailable: docker did not report an image identifier")
 
     def docker(self, *args):
         return subprocess.run([self.program, *args], capture_output=True, text=True, encoding="utf-8",
@@ -85,7 +91,16 @@ class DockerSandbox:
             path = Workspace(root).path(relative)
             if path.exists():
                 line += ["--mount", self.mount(path, relative, True)]
-        return line + ["--workdir", "/workspace", "--entrypoint", argv[0], self.image, *argv[1:]], name
+        return line + ["--workdir", "/workspace", "--entrypoint", argv[0], self.image_id, *argv[1:]], name
 
     def remove(self, name):
+        """Only ever a container this code started: its generated name and its label must both match."""
+        if not CONTAINER.fullmatch(name):
+            raise ValueError("not a Potklin container name: " + name)
+        key, value = LABEL.split("=")
+        found = self.docker("container", "inspect", "--format", '{{index .Config.Labels "' + key + '"}}', name)
+        if found.returncode:
+            return
+        if found.stdout.strip() != value:
+            raise PermissionError("refusing to remove a container without Potklin's label: " + name)
         self.docker("rm", "--force", name)

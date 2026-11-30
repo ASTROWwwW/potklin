@@ -258,7 +258,7 @@ class _Run:
             checkpoint_failed = True
             error = short(f"{error + '; ' if error else ''}checkpoint: {type(e).__name__}: {e}", 500)
         result = verdict.decide(status, bool(self.checks), baseline, final, held, tampered, self.review_state(),
-                                self.integrity(untracked, weakened), checkpoint_failed)
+                                self.integrity(untracked, weakened), checkpoint_failed, bool(self.holdout))
         if rollback_on_failure and changes and result["status"] not in verdict.KEEPS_CHANGES:
             try:
                 rollback = self.checkpoints.rollback(self.mission)

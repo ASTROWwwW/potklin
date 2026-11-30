@@ -150,23 +150,39 @@ class Orchestrator:
             acceptance.validate(checks + [acceptance.parse(c) for c in contract.holdout], self.runner.workspace,
                                 self.runner.commands)
         state = {"id": uuid.uuid4().hex, "contract": asdict(contract), "root": str(root or ""), "status": "running",
-                 "phase": "plan" if mode["plan"] == "first" else "direct", "budget": budget, "steps_used": 0,
+                 "phase": "baseline", "budget": budget, "steps_used": 0,
                  "guarded": acceptance.fingerprint(root, contract.protect) if contract.protect else {},
                  "baseline": None, "integrity": [], "writes": 0, "tasks": [], "attempts": [], "signatures": [],
                  "repairs": 0, "failure": "", "inflight": None, "fingerprint": None, "outcome": None,
                  "external": self.verifier is not None}
-        started = self.snapshot()
-        if started is None and self.runner.commands is not None and checks:
-            state["integrity"].append("command effects are not tracked: the workspace is too large or unreadable")
+        # On record before anything runs, with the state a resume will compare against.
+        state["fingerprint"] = self.snapshot()
+        self.store.save(state)
+        return self.drive(state)
+
+    def phase_baseline(self, state, mode):
+        """What the checks say before the model touches anything. Running them can itself change files."""
+        contract = state["contract"]
+        checks = [acceptance.parse(c) for c in contract["checks"]]
+        event = self.runner.journal.db.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
+        state["inflight"] = {"task": "baseline", "mark": self.checkpoints.mark(state["id"]), "event": event}
+        started = state["fingerprint"] = self.snapshot()
+        self.store.save(state)
+        if any(c.kind == "command" for c in checks):
+            self.runner.journal.append(state["id"], "command_started", {})
+            if started is None:
+                state["integrity"].append("command effects are not tracked: the workspace is too large or unreadable")
+        began = time.monotonic()
         state["baseline"] = acceptance.evaluate(checks, self.runner.workspace, self.runner.commands) if checks else []
+        self.runner.metrics.verification(time.monotonic() - began)
         state["fingerprint"] = self.snapshot()
         if started is not None and state["fingerprint"] is not None:
             effects = tree.changes(started, state["fingerprint"])
             touched = sorted(set(effects["created"] + effects["modified"] + effects["deleted"]) - TEST_ARTIFACTS)
             if touched:
                 state["integrity"].append("the first run of the checks created or changed files: " + ", ".join(touched)[:300])
-        self.store.save(state)
-        return self.drive(state)
+        state["inflight"] = None
+        state["phase"] = "plan" if mode["plan"] == "first" else "direct"
 
     def resume(self, identifier, grants, accept_changes=False):
         """`grants` holds the permissions given again on this command line; they must cover the original ones."""

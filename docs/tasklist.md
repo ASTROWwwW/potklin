@@ -26,7 +26,10 @@ A scripted-model test proves what the runtime does, not that a real model does b
 | 3 | Docker sandbox | tested | real containers on Windows and Linux CI; Linux mount-swap test needs the CI result |
 | 3 | Isolated missions: rehearsal, apply, undo, recover | tested | crash points simulated, not by killing the process |
 | 3 | Windows Sandbox, bubblewrap, macOS sandbox backends | todo | Docker is the only isolating backend |
-| 4 | Resumable runs | tested | |
+| 4 | Resumable runs | tested | the run is recorded before its first check |
+| 2 | Success only after completion; a run out of budget or stalled is partial even without review | tested | `tests/test_proof_binding.py` |
+| 3 | Proof replayed on the files to bring back and bound to the exact workspace state | tested | dependency folders compared by size and date; a program that ignores the lock can still write during apply, which is detected, not prevented |
+| 3 | Sandbox image pinned by identifier; only labelled Potklin containers removed | tested | |
 | 5 | Planning and bounded subdivision | tested | scripted model only; effect on success unmeasured |
 | 6 | Repair and failure signatures | tested | scripted model only |
 | 7 | Runtime-kept record of omitted steps | tested | |

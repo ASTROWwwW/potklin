@@ -50,7 +50,7 @@ class CommandLine(unittest.TestCase):
             self.assertIn(flag, text)
         self.assertIn(name, line)
         self.assertNotIn("--privileged", line)
-        self.assertEqual(line[-2:], ["img", "-V"])
+        self.assertEqual(line[-2:], ["sha256:abc", "-V"])
 
 
 @unittest.skipUnless(available(), f"Docker with a local {IMAGE} image is not available")

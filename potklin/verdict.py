@@ -22,7 +22,8 @@ def state_of(results):
     return "passed" if passed(results) else "failed"
 
 
-def decide(stopped, has_checks, baseline, final, held, tampered, review, integrity, checkpoint_failed):
+def decide(stopped, has_checks, baseline, final, held, tampered, review, integrity, checkpoint_failed,
+           holdout_requested=False):
     status = stopped
     if tampered:
         status = "protected_modified"
@@ -33,7 +34,9 @@ def decide(stopped, has_checks, baseline, final, held, tampered, review, integri
             # Checks that already passed before the mission prove nothing about it.
             if passed(baseline):
                 status = "checks_passed_non_discriminating"
-            elif review == "not_completed" or integrity:
+            elif (EXECUTION.get(stopped) != "completed" or review == "not_completed" or integrity
+                  or (holdout_requested and not held)):
+                # Passing checks are evidence, but the model never said it was done: that is not a success.
                 status = "partially_verified"
             else:
                 status = "verified"
