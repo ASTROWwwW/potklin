@@ -39,10 +39,16 @@ A scripted-model test proves what the runtime does, not that a real model does b
 | 7 | Context-size study on the real model, semantic retrieval | todo | |
 | 8 | Per-call telemetry: engine durations, tokens, rates, context size, RAM and VRAM, tool and check time, planning and review cost, by attempt | tested | memory is sampled after each call, not at its peak. See the real-model observations |
 | 8 | Streamed replies with a timeout that says how far the reply got | tested | scripted streams; see real-model observations |
-| 8 | Backend interface, llama.cpp comparison, placement, speculation, Intel accelerators | blocked | needs an idle machine: the one real run happened with the desktop in use and is not a measurement |
+| 8 | Why decode fell to 4 t/s | model | the engine's automatic placement overfills video memory held by other applications; 4.8 against 33.4 t/s, interleaved, two rounds. [Diagnosis](inference-diagnosis.md) |
+| 8 | Adaptive resource manager (`--adaptive`) | model | one real mission: chose the measured `num_gpu=20`, 150 s against a 681 s timeout. Collapse, timeout and crash reactions tested on a simulated engine only. Idle-machine behaviour unmeasured |
+| 8 | Engine crash on load (`CUDA error: shared object initialization failed`) | todo | seen twice, not reproduced, cause unknown |
+| 8 | Light graphics on the Intel GPU | blocked | needs the owner's authorisation to change graphics settings |
+| 8 | Backend interface, llama.cpp comparison, speculation, Intel accelerators for auxiliary work | todo | |
 | 9 | Skills: metadata first, deterministic selection, opt-in `--skills`, user folders, candidate and disabled states | tested | 4 built-in packs. Their authors know the evaluation tasks: only unseen tasks can show a gain. No effect measured |
 | 9 | Memory: kind, project scope, source, date, correction, expiry; opt-in `--memory`; `remember`, `memories`, `forget` | tested | only user notes and runtime records of verified runs are written; lexical retrieval; no effect measured |
-| 10 | Teacher and student learning, later training | todo | waits for verified trajectories and a baseline |
+| 10 | Teacher and student without changing weights: consented redacted export, candidate skill, evidence-gated promotion | tested | no teacher consulted, no promotion run; sending to a teacher stays a manual act of the user |
+| 10 | Training (SFT, LoRA, distillation) | todo | waits for verified trajectories and a baseline |
+| 4 | Run record: decisions, per-attempt checks, errors, changed files, budgets (`potklin show`) | tested | |
 | 11 | Browser, desktop, documents and GitHub as mission tools; conversation continuity | todo | |
 | 12 | Paired comparison harness: 1.0.0rc2, `standard`, `auto`, `deep` | tested | `scripts/compare_engines.py`, scripted rows only |
 | 12 | The campaign itself | blocked | the readiness check refuses: other applications hold video memory and load the processor |
@@ -51,12 +57,14 @@ A scripted-model test proves what the runtime does, not that a real model does b
 | 13 | Prompt injection: capability tests and auto-running files | tested | an injected model can still write wrong content to any writable path |
 | 13 | Packaging, hardware diagnosis, licence choice (owner's decision) | todo | |
 
-## Real-model observations
+## Real-model observations, 2026-11-30, desktop in use
 
-2026-11-30, `huihui_ai/Qwen3.6-abliterated:35b-a3b`, one mission with `--sandbox`: the model fixed the file, the
-check passed in the container and the review started; a later reply exceeded the 300 s timeout. The run ended
-`failed` and nothing was brought back. Replies took 12 to 144 s with other GPU applications running and 2.3 GB of
-commit memory free. The default reply timeout is now 600 s (`--model-timeout`). This is not a performance figure.
+- Sandboxed mission, automatic placement: `failed`, reply timeout (300 s limit) after the check had passed; nothing
+  was brought back. Instrumented repeat: decode about 3.5 t/s; stopped once the cause was measurable.
+- Same mission with `--adaptive`: `verified`, applied, 150 s. **A hidden oracle rejected the result** (`-1s`
+  accepted): a false proof, with the review pass on.
+- Placement campaigns: see [inference diagnosis](inference-diagnosis.md).
+- Streamed tool calls work with the real server.
 
 ## Known limits
 

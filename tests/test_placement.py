@@ -131,7 +131,7 @@ class Governing(unittest.TestCase):
         governor = self.governor(client, profiles=[profile(24, 10000, 30), profile(None, 13000, 55)])
         for _ in range(3):
             reply = self.ask(governor)
-        self.assertEqual(client.sent, [(8192, 24)] * 3)
+        self.assertEqual(client.sent, [(16384, 24)] * 3)
         self.assertEqual((client.unloads, reply["placement"]["choice"]), (0, "num_gpu=24"))
 
     def test_two_slow_replies_move_layers_off_the_gpu_between_requests(self):
@@ -173,7 +173,7 @@ class Governing(unittest.TestCase):
         self.ask(governor)
         self.ask(governor, size=50000)
         self.ask(governor)
-        self.assertEqual([c for c, _ in client.sent], [8192, 24576, 24576])
+        self.assertEqual([c for c, _ in client.sent], [16384, 24576, 24576])
         self.assertEqual(client.unloads, 1)
 
     def test_it_refuses_to_load_into_a_saturated_machine(self):
@@ -186,7 +186,7 @@ class Governing(unittest.TestCase):
         client = FakeClient([20])
         governor = Governor(client, sample=lambda: {})
         self.ask(governor)
-        self.assertEqual(client.sent, [(8192, "auto")])
+        self.assertEqual(client.sent, [(16384, "auto")])
 
 
 if __name__ == "__main__":

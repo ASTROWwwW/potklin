@@ -108,6 +108,14 @@ potklin --workspace path/to/project remember "Tests now run with pytest" --repla
 potklin --workspace path/to/project forget <id>
 ```
 
+## Adaptive placement
+
+`--adaptive` fits the number of GPU layers and the context to the video memory free when the model loads, keeping
+`--vram-reserve-mb` (default 1024) aside, and reconfigures between requests when decode speed collapses. It uses the
+profiles measured by `scripts/placement_ab.py` (`--profiles`, default next to the journal) and estimates otherwise.
+`potklin doctor` shows whether the machine is idle enough to benchmark. See
+[the diagnosis that motivated it](inference-diagnosis.md). It is off by default until measured on more conditions.
+
 ## Large projects
 
 With the `coding` mod the model has `coding.overview` (a bounded map of a folder with main definitions),

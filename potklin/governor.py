@@ -11,6 +11,8 @@ from .ollama import ModelTimeout
 # Deliberately above what was measured here, where 16 layers used 8531 MiB in all.
 FIXED_MB = 1500
 RECONFIGURATIONS = 3
+# Starting smaller saved nothing and cost a 22 s reload as soon as a mission read its second file.
+STARTING_CONTEXT = 16384
 ENGINE_CRASH = "process has terminated"
 
 
@@ -79,7 +81,7 @@ class Governor:
 
     def chat(self, messages, think=False, tokens=512, structured=False, tools=None):
         size = len(json.dumps(messages, ensure_ascii=False)) + len(json.dumps(tools or [], ensure_ascii=False))
-        current = self.choice.context if self.choice else 0
+        current = self.choice.context if self.choice else min(STARTING_CONTEXT, self.ceiling)
         context = placement.context_for(size, tokens, self.ceiling, current)
         if self.choice is None:
             self.configure(context, "first load")
@@ -87,7 +89,7 @@ class Governor:
             self.collapsed = False
             self.avoid.add(self.choice.name)
             self.configure(context, "decode speed collapsed")
-        elif context != current:
+        elif context != self.choice.context:
             self.configure(context, "context grew")
         request = {"think": think, "tokens": tokens, "structured": structured, "tools": tools}
         try:
