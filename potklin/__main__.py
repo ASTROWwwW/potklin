@@ -67,7 +67,8 @@ def parser():
                          help="work on a copy; only a verified result is brought back, and it can be undone")
     mission.add_argument("--apply", choices=["verified", "never"], default="verified",
                          help="with --isolate, when to bring the changes back")
-    mission.add_argument("--sandbox", metavar="IMAGE", help="run declared commands in this local Docker image, without network")
+    mission.add_argument("--sandbox", metavar="IMAGE",
+                         help="run declared commands in this local Docker image, without network; implies --isolate")
     mission.add_argument("--sandbox-memory", default="2g")
     mission.add_argument("--sandbox-cpus", type=float, default=2.0)
     mission.add_argument("--sandbox-readonly", action="store_true", help="mount the workspace read-only for commands")
@@ -90,6 +91,8 @@ def parser():
         action.add_argument("stage")
         if name == "undo":
             action.add_argument("--force", action="store_true", help="also overwrite files edited since the apply")
+        if name == "discard":
+            action.add_argument("--force", action="store_true", help="delete even the backups of an unfinished write")
     rollback = sub.add_parser("rollback", help="undo the file writes of a mission")
     rollback.add_argument("mission")
     rollback.add_argument("--force", action="store_true", help="also overwrite files edited since the mission")
@@ -130,7 +133,7 @@ def staging_home(a):
 def stage_command(a):
     stage = Stage.open(staging_home(a), a.stage)
     if a.command == "discard":
-        stage.discard()
+        stage.discard(a.force)
         show({"discarded": a.stage})
         return 0
     if a.command == "apply":
@@ -168,6 +171,8 @@ def mission_scope(a):
     a.review = a.review if a.review is not None else scope.get("review", True)
     a.isolate = a.isolate or scope.get("isolate", False)
     a.sandbox = a.sandbox or scope.get("sandbox")
+    # A sandbox only ever mounts a clean copy: no mask can hide a secret under every spelling.
+    a.isolate = a.isolate or bool(a.sandbox)
     return scope.get("commands")
 
 
@@ -198,9 +203,16 @@ def finish_stage(stage, result, policy):
     stage.save(mission=result["mission"])
     report = {"id": stage.id, "applied": [], "conflicts": [], "refused": [], "pending": False}
     delta = stage.delta()
+    left_behind = stage.left_behind()
+    if left_behind and result["status"] in {"verified", "partially_verified"}:
+        # The checks ran with files that would stay in the copy, so they prove nothing about the workspace.
+        issue = "the staged copy changed where nothing is brought back: " + ", ".join(left_behind)[:300]
+        result.update(status="partially_verified", outcome="partial", verified=False)
+        result["verdict"]["integrity"].append(issue)
+    report["left_behind"] = left_behind
     if result.get("resumable"):
         report.update(pending=True, folder=str(stage.tree))
-    elif not any(delta.values()):
+    elif not any(delta.values()) and not left_behind:
         stage.discard()
         report["id"] = None
     elif result["verified"] and policy == "verified":
@@ -241,7 +253,7 @@ def run_mission(a, journal):
     check_context(a)
     # Fail on a bad command set or an unavailable sandbox before anything is copied.
     commands = load_commands(a, declared, a.workspace)
-    stage = Stage.create(a.workspace, staging_home(a)) if a.isolate else None
+    stage = Stage.create(a.workspace, staging_home(a), clean=bool(a.sandbox)) if a.isolate else None
     root = stage.tree if stage else a.workspace
     try:
         if stage and commands:

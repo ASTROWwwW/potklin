@@ -75,11 +75,16 @@ class Verdict(unittest.TestCase):
         self.assert_state(result, "partially_verified", "partial")
         self.assertEqual(result["untracked_changes"], {"created": [], "modified": [], "deleted": ["notes.txt"]})
 
-    def test_new_files_from_a_command_are_reported_without_voiding(self):
+    def test_a_new_file_from_a_command_is_not_part_of_the_proof(self):
         self.declare(report="open('report.txt', 'w').write('x')")
         result = self.solve(call("commands.run", name="report"), DONE)
-        self.assert_state(result, "verified", "verified")
+        self.assert_state(result, "partially_verified", "partial")
         self.assertEqual(result["untracked_changes"]["created"], ["report.txt"])
+
+    def test_coverage_data_left_by_a_test_run_is_tolerated(self):
+        self.declare(measure="open('.coverage', 'w').write('x')")
+        result = self.solve(call("commands.run", name="measure"), DONE)
+        self.assert_state(result, "verified", "verified")
 
     def test_file_checks_see_what_the_commands_left(self):
         self.declare(wipe="import pathlib; pathlib.Path('calc.py').unlink(missing_ok=True)")

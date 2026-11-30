@@ -9,6 +9,7 @@ import stat
 import uuid
 from pathlib import Path
 from . import tree
+from .checkpoint import keyer
 from .checks import HEAVY_DIRS, NEVER_WALKED
 from .edits import write_atomic
 from .mods import Workspace, is_protected_name
@@ -18,6 +19,8 @@ MAX_COPY_BYTES = 2_147_483_648
 NOT_COPIED = frozenset(NEVER_WALKED - {".git"} | {".potklin"})
 # Compared and brought back. The rest is copied for the commands to use, and never written back.
 UNTRACKED = frozenset(NEVER_WALKED | HEAVY_DIRS | {".potklin"})
+# A phase that never finished, and where recovering it leads.
+UNFINISHED = {"applying": "open", "undoing": "undone"}
 
 
 def is_secret(relative):
@@ -27,6 +30,21 @@ def is_secret(relative):
 def manifest(root):
     entries = tree.snapshot(root, UNTRACKED, MAX_COPY_FILES, MAX_COPY_BYTES)
     return {path: digest for path, digest in entries.items() if not is_secret(path)}
+
+
+def aside(root):
+    """A stamp for every file of the copy that is never brought back, caches a test run rewrites excepted."""
+    stamps = {}
+    for relative, path in tree.walk(root, frozenset()):
+        parts = relative.split("/")
+        if not (set(parts[:-1]) & UNTRACKED or is_secret(relative)):
+            continue
+        if ".pytest_cache" in parts or relative == ".git/index" or ("__pycache__" in parts and relative.endswith(".pyc")):
+            continue
+        info = path.lstat()
+        # On Windows the third value is the creation time; elsewhere it moves on any change and cannot be set back.
+        stamps[relative] = [info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    return stamps
 
 
 def save_json(file, value):
@@ -50,7 +68,8 @@ class Stage:
         save_json(self.folder / "state.json", self.state)
 
     @classmethod
-    def create(cls, source, home):
+    def create(cls, source, home, clean=False):
+        """With clean, repository data is left out too: required before a sandbox may mount the copy."""
         source = Path(source).resolve(strict=True)
         home = Path(home).resolve()
         if home.is_relative_to(source):
@@ -58,7 +77,7 @@ class Stage:
         folder = home / uuid.uuid4().hex
         (folder / "tree").mkdir(parents=True)
         try:
-            skipped = copy_tree(source, folder / "tree")
+            skipped = copy_tree(source, folder / "tree", clean)
             baseline = manifest(folder / "tree")
             if manifest(source) != {**baseline, **{p: v for p, v in manifest(source).items() if p in skipped}}:
                 raise ValueError("the workspace changed while it was being copied; try again")
@@ -66,7 +85,8 @@ class Stage:
             shutil.rmtree(folder, onexc=force_remove)
             raise
         save_json(folder / "state.json", {"source": str(source), "phase": "open", "baseline": baseline,
-                                          "skipped": sorted(skipped), "mission": None, "journal": []})
+                                          "aside": aside(folder / "tree"), "skipped": sorted(skipped), "mission": None,
+                                          "journal": [], "new_dirs": []})
         return cls(folder)
 
     @classmethod
@@ -81,6 +101,19 @@ class Stage:
     def delta(self):
         return tree.changes(self.state["baseline"], manifest(self.tree))
 
+    def left_behind(self):
+        """Files of the copy that changed where nothing is ever brought back. A proof may depend on them."""
+        before, now = self.state["aside"], aside(self.tree)
+        return sorted(p for p in before.keys() | now.keys() if before.get(p) != now.get(p))
+
+    def clashes(self, paths, current, leaving):
+        """Source files the disk would treat as one of the paths although they are spelled differently."""
+        key = keyer(self.source)
+        spelled = {}
+        for name in current:
+            spelled.setdefault(key(name), []).append(name)
+        return {other for path in paths for other in spelled.get(key(path), []) if other != path and other not in leaving}
+
     def apply(self):
         """Bring the stage back. All or nothing: any file edited meanwhile in the source blocks everything."""
         self.require("open")
@@ -90,30 +123,32 @@ class Stage:
         paths = sorted(delta["created"] + delta["modified"] + delta["deleted"])
         unusable = [p for p in paths if staged.get(p, "").startswith("link:") or staged.get(p) in {"special", "unreadable"}
                     or baseline.get(p, "").startswith("link:")]
-        conflicts = [p for p in paths if current.get(p) != baseline.get(p) and current.get(p) != staged.get(p)]
+        conflicts = {p for p in paths if current.get(p) != baseline.get(p) and current.get(p) != staged.get(p)}
+        conflicts = sorted(conflicts | self.clashes(paths, current, set(delta["deleted"])))
         for path in paths:
             try:
                 Workspace(self.source).path(path)
             except PermissionError:
                 unusable.append(path)
         if conflicts or unusable:
-            return {"applied": [], "conflicts": conflicts, "refused": sorted(set(unusable))}
+            return {"applied": [], "conflicts": conflicts, "refused": sorted(set(unusable)), "left_behind": []}
         self.record(paths, current, staged)
         self.save(phase="applying")
+        steps = [(e["path"], e["after"], e["before"]) for e in self.state["journal"]]
         try:
-            self.write([(e["path"], e["after"]) for e in self.state["journal"]], self.tree)
+            self.write(steps, {path: (self.tree / path, None) for path in paths})
         except OSError as error:
             restored = self.recover()
             raise OSError(f"apply failed and was undone ({restored}): {error}") from error
         self.save(phase="applied")
-        return {"applied": paths, "conflicts": [], "refused": []}
+        return {"applied": paths, "conflicts": [], "refused": [], "left_behind": self.left_behind()}
 
     def record(self, paths, before, after):
         """Back up every original before the first write, so an interrupted apply can be undone."""
         if self.backup.exists():
             shutil.rmtree(self.backup, onexc=force_remove)
         self.backup.mkdir()
-        journal = []
+        journal, new_dirs = [], set()
         for number, path in enumerate(paths):
             entry = {"path": path, "before": before.get(path), "after": after.get(path), "copy": None, "mode": None}
             if entry["before"] is not None:
@@ -122,24 +157,48 @@ class Stage:
                 entry["copy"], entry["mode"] = str(number), stat.S_IMODE(original.stat().st_mode)
                 if tree.fingerprint_file(self.backup / str(number)) != entry["before"]:
                     raise ValueError("file changed while it was backed up: " + path)
+            if entry["after"] is not None:
+                new_dirs.update(p.as_posix() for p in Path(path).parents
+                                if p.parts and not (self.source / p).is_dir())
             journal.append(entry)
-        self.save(journal=journal)
+        self.save(journal=journal, new_dirs=sorted(new_dirs))
 
-    def write(self, targets, origin=None):
-        """Remove first, then write: a case-only rename or a file replacing a folder needs that order."""
-        for path, _ in targets:
+    def write(self, steps, origin, force=False):
+        """Each step is (path, wanted content or None, content expected there now).
+
+        Everything is checked before the first removal. Removals come first: a case-only rename or a
+        file replacing a folder needs that order.
+        """
+        ours = {path for path, _, _ in steps}
+        removals = []
+        for path, wanted, expected in steps:
             # Refuses a path that became a link, so neither chmod nor unlink can reach outside.
-            target = Workspace(self.source).path(path)
-            if target.is_file():
-                os.chmod(target, stat.S_IWRITE | stat.S_IMODE(target.stat().st_mode))
-                (self.source / path).unlink()
-                prune((self.source / path).parent, self.source)
-        for path, wanted in targets:
+            Workspace(self.source).path(path)
+            target = self.source / path
+            if not target.is_file():
+                continue
+            if target.name not in os.listdir(target.parent):
+                # The disk matched another spelling. Ours when the journal holds it, as in a case-only rename.
+                actual = next(n for n in os.listdir(target.parent) if n.casefold() == target.name.casefold()
+                              or os.path.samefile(target.parent / n, target))
+                if (Path(path).parent / actual).as_posix() in ours:
+                    continue
+                raise OSError("another file is in the way of " + path)
+            if not force and tree.fingerprint_file(target) not in (expected, wanted):
+                raise OSError("changed meanwhile: " + path)
+            removals.append(target)
+        for target in removals:
+            os.chmod(target, stat.S_IWRITE | stat.S_IMODE(target.stat().st_mode))
+            target.unlink()
+            prune(target.parent, self.source)
+        for path, wanted, _ in steps:
             if wanted is None:
                 continue
             target = Workspace(self.source).path(path)
+            if (self.source / path).exists():
+                raise OSError("appeared meanwhile: " + path)
             target.parent.mkdir(parents=True, exist_ok=True)
-            file, mode = origin[path] if isinstance(origin, dict) else (origin / path, None)
+            file, mode = origin[path]
             data = file.read_bytes()
             mode = stat.S_IMODE(file.stat().st_mode) if mode is None else mode
             write_atomic(target, data)
@@ -147,20 +206,38 @@ class Stage:
             if tree.fingerprint_file(target) != wanted:
                 raise OSError("written file does not match: " + path)
 
-    def restore(self, entries):
+    def clean(self):
+        """Remove what an interrupted write leaves around its files: temporary files and empty new folders."""
+        folders = {parent for e in self.state["journal"] for parent in Path(e["path"]).parents}
+        for relative in folders:
+            folder = self.source / relative
+            if folder.is_dir():
+                for leftover in folder.glob(".potklin-*"):
+                    if leftover.is_file() and not tree.is_link(leftover):
+                        leftover.unlink()
+        for name in sorted(self.state["new_dirs"], key=len, reverse=True):
+            folder = Workspace(self.source).path(name)
+            if folder.is_dir() and not any(folder.iterdir()):
+                folder.rmdir()
+
+    def restore(self, entries, force=False):
+        self.clean()
         origin = {e["path"]: (self.backup / e["copy"], e["mode"]) for e in entries if e["copy"] is not None}
-        self.write([(e["path"], e["before"]) for e in entries], origin)
+        self.write([(e["path"], e["before"], e["after"]) for e in entries], origin, force)
+        self.clean()
 
     def recover(self):
-        """Undo an apply that never finished. Files someone changed since are left alone and reported."""
-        self.require("applying")
+        """Finish going back after an interrupted apply or undo. Files someone changed since are left alone."""
+        started = self.state["phase"]
+        if started not in UNFINISHED:
+            raise ValueError(f"stage is {started}; there is nothing to recover")
         current = manifest(self.source)
         ours = [e for e in self.state["journal"] if current.get(e["path"]) in (e["after"], None, e["before"])]
         foreign = sorted(e["path"] for e in self.state["journal"] if e not in ours)
         self.restore([e for e in ours if current.get(e["path"]) != e["before"]])
         now = manifest(self.source)
         incomplete = sorted(e["path"] for e in self.state["journal"] if now.get(e["path"]) != e["before"])
-        self.save(phase="open" if not incomplete else "applying")
+        self.save(phase=started if incomplete else UNFINISHED[started])
         return {"incomplete": incomplete, "foreign": foreign}
 
     def undo(self, force=False):
@@ -168,19 +245,22 @@ class Stage:
         self.require("applied")
         current = manifest(self.source)
         entries = self.state["journal"]
-        conflicts = sorted(e["path"] for e in entries if current.get(e["path"]) not in (e["after"], e["before"]))
+        conflicts = {e["path"] for e in entries if current.get(e["path"]) not in (e["after"], e["before"])}
+        paths = [e["path"] for e in entries]
+        conflicts = sorted(conflicts | self.clashes(paths, current, set(paths)))
         if conflicts and not force:
-            return {"restored": [], "conflicts": conflicts, "incomplete": sorted(e["path"] for e in entries)}
-        self.restore([e for e in entries if current.get(e["path"]) != e["before"]])
+            return {"restored": [], "conflicts": conflicts, "incomplete": sorted(paths)}
+        self.save(phase="undoing")
+        self.restore([e for e in entries if current.get(e["path"]) != e["before"]], force)
         now = manifest(self.source)
         incomplete = sorted(e["path"] for e in entries if now.get(e["path"]) != e["before"])
-        self.save(phase="undone" if not incomplete else "applied")
-        return {"restored": sorted(e["path"] for e in entries if e["path"] not in incomplete),
-                "conflicts": conflicts, "incomplete": incomplete}
+        self.save(phase="undone" if not incomplete else "undoing")
+        return {"restored": sorted(p for p in paths if p not in incomplete), "conflicts": conflicts,
+                "incomplete": incomplete}
 
-    def discard(self):
-        if self.state["phase"] == "applying":
-            raise ValueError("an apply was interrupted; recover it first, the backups are the only copy")
+    def discard(self, force=False):
+        if self.state["phase"] in UNFINISHED and not force:
+            raise ValueError("a write to the workspace was interrupted; recover it first, the backups are the only copy")
         shutil.rmtree(self.folder, onexc=force_remove)
 
     def require(self, phase):
@@ -202,11 +282,12 @@ def prune(folder, root):
         folder = folder.parent
 
 
-def copy_tree(source, destination):
+def copy_tree(source, destination, clean=False):
     """Copy without secrets and without following links. Returns the relative paths left out."""
     skipped, count, total = set(), 0, 0
     for relative, path in tree.walk(source, NOT_COPIED):
-        if is_secret(relative) or tree.is_link(path) or not path.is_file():
+        private = clean and any(is_protected_name(part) for part in relative.split("/"))
+        if private or is_secret(relative) or tree.is_link(path) or not path.is_file():
             skipped.add(relative)
             continue
         count, total = count + 1, total + path.stat().st_size

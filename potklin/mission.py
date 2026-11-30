@@ -29,6 +29,8 @@ REVIEW = (
 TOOL_ERRORS = (ValueError, PermissionError, OSError, UnicodeError, subprocess.SubprocessError)
 
 LEDGER_LIMIT = 3000
+# Data a test runner leaves behind, which nothing executes.
+TEST_ARTIFACTS = {".coverage"}
 CALLS_PER_REPLY = 4
 COMMAND_DESCRIPTION = "Run one user-declared command by name and return its exit code and output. Available names: "
 HISTORY_ARGUMENT_LIMIT = 2000
@@ -289,12 +291,16 @@ class _Run:
         issues = list(self.carry.integrity) if self.carry is not None else []
         if self.verification_effects:
             issues.append("verification changed existing files: " + short(", ".join(sorted(self.verification_effects)), 300))
+        if self.tracking_note:
+            # Without tracking, nothing says what the commands touched: that is not a clean proof.
+            issues.append(self.tracking_note)
         if untracked:
-            outside = sorted(set(untracked["modified"] + untracked["deleted"]) - self.verification_effects)
+            outside = set(untracked["created"] + untracked["modified"] + untracked["deleted"])
+            outside = sorted(outside - self.verification_effects - TEST_ARTIFACTS)
             if outside:
-                issues.append("files changed outside the file tools, absent from the diff and not restorable: "
+                issues.append("files created or changed outside the file tools, absent from the diff and not restorable: "
                               + short(", ".join(outside), 300))
-        return issues
+        return list(dict.fromkeys(issues))
 
     def review_state(self):
         if not self.review_requested:

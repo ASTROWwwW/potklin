@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest import mock
 from potklin.execution import CommandSet
 from potklin.isolation import DockerSandbox
+from potklin.staging import Stage
 
 IMAGE = os.environ.get("POTKLIN_TEST_IMAGE", "python:3.12-slim")
 
@@ -56,7 +57,7 @@ class RealContainer(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         base = Path(self.tmp.name).resolve()
-        self.root = base / "project"
+        self.source = self.root = base / "project"
         self.root.mkdir()
         (self.root / ".env").write_text("API_KEY=topsecret", encoding="utf-8")
         (self.root / ".git").mkdir()
@@ -64,7 +65,7 @@ class RealContainer(unittest.TestCase):
         (self.root / "tests").mkdir()
         (self.root / "tests" / "keep.py").write_text("x = 1\n", encoding="utf-8")
         (base / "outside.txt").write_text("host secret", encoding="utf-8")
-        self.outside = base / "outside.txt"
+        self.root = Stage.create(self.source, base / "state", clean=True).tree
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -96,15 +97,15 @@ class RealContainer(unittest.TestCase):
         self.assertTrue(result["output"].startswith("None False [] False "), result["output"])
         self.assertNotEqual(result["output"].split()[-1], "0")
 
-    def test_workspace_secrets_are_masked(self):
-        result = self.run_python("print(repr(open('.env').read()))")
-        self.assertNotIn("topsecret", result["output"])
+    def test_workspace_secrets_and_repository_data_are_not_there(self):
+        result = self.run_python("import os; print([n for n in ('.env', '.ENV', '.git') if os.path.exists(n)])")
+        self.assertEqual(result["output"].strip(), "[]")
 
-    def test_protected_paths_metadata_and_system_are_read_only(self):
-        for path in ("tests/keep.py", ".git/config", "/etc/passwd", ".env"):
+    def test_protected_paths_and_system_are_read_only(self):
+        for path in ("tests/keep.py", "/etc/passwd"):
             self.assert_blocked(f"open({path!r}, 'a').write('x')")
         self.assertEqual((self.root / "tests" / "keep.py").read_text(), "x = 1\n")
-        self.assertEqual((self.root / ".env").read_text(), "API_KEY=topsecret")
+        self.assertEqual((self.source / ".env").read_text(), "API_KEY=topsecret")
 
     def test_a_read_only_workspace_cannot_be_written(self):
         result = self.run_python("open('made.txt','w').write('x')", readonly_workspace=True)

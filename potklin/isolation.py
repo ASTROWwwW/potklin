@@ -25,7 +25,7 @@ class DockerSandbox:
         if not LIMIT.fullmatch(memory) or not 0.1 <= cpus <= 64 or not 16 <= pids <= 4096:
             raise ValueError("invalid sandbox limits")
         self.image, self.memory, self.cpus, self.pids = image, memory, cpus, pids
-        self.readonly_workspace, self.protected = readonly_workspace, ()
+        self.readonly_workspace, self.protected, self.checked = readonly_workspace, (), set()
         self.program = program or find_program("docker", root)
         found = self.docker("image", "inspect", "--format", "{{.Id}}", image)
         if found.returncode:
@@ -42,38 +42,31 @@ class DockerSandbox:
                 "network": "none", "memory": self.memory, "cpus": self.cpus, "pids": self.pids,
                 "workspace": "read-only" if self.readonly_workspace else "read-write"}
 
-    def masks(self, root):
-        """Secrets become empty files, repository metadata and protected paths become read-only."""
-        mounts = []
-        top = Path(root)
-        git = top / ".git"
-        if git.exists():
-            mounts.append(self.mount(git, ".git", True))
-        for relative, path in walk(top, frozenset({".git", "node_modules", ".venv", "venv"})):
-            if any(is_protected_name(part) for part in relative.split("/")) and path.is_file():
-                mounts.append(f"type=bind,source={os.devnull if os.name != 'nt' else self.empty()},"
-                              f"target=/workspace/{relative},readonly")
-        for relative in self.protected:
-            path = top / relative
-            if path.exists():
-                mounts.append(self.mount(path, relative, True))
-        return mounts
+    def require_clean(self, root):
+        """A mount cannot hide every spelling of a secret on a disk that ignores case, so none may be there.
 
-    def empty(self):
-        file = Path.home() / ".potklin" / "empty"
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_bytes(b"")
-        return file
+        Checked once per folder: what a command creates in the copy afterwards never leaves it.
+        """
+        if root in self.checked:
+            return
+        for relative, _ in walk(root, frozenset()):
+            if any(is_protected_name(part) for part in relative.split("/")):
+                raise PermissionError("the sandbox only mounts a clean copy, without secrets or repository data; found "
+                                      + relative)
+        self.checked.add(root)
 
     @staticmethod
     def mount(source, relative, readonly):
-        if "," in str(source) or "," in relative:
-            raise ValueError("sandbox mounts cannot hold a comma in a path")
+        # Docker reads this value as CSV: any of these would start another field.
+        if any(c in ',"\r\n' for c in str(source) + relative):
+            raise ValueError("sandbox mounts cannot hold a comma, a quote or a line break in a path")
         target = "/workspace" + ("/" + relative if relative else "")
         return f"type=bind,source={source},target={target}" + (",readonly" if readonly else "")
 
     def command(self, root, argv):
         """Return the host command line and the container name."""
+        root = Path(root)
+        self.require_clean(root)
         name = "potklin-" + uuid.uuid4().hex
         user = "65534:65534" if sys.platform == "win32" else f"{os.getuid()}:{os.getgid()}"
         line = [self.program, "run", "--rm", "--name", name, "--pull", "never", "--init",
@@ -81,9 +74,10 @@ class DockerSandbox:
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", str(self.pids),
                 "--memory", self.memory, "--memory-swap", self.memory, "--cpus", str(self.cpus), "--user", user,
                 "--env", "HOME=/tmp", "--env", "PYTHONDONTWRITEBYTECODE=1", "--env", "PYTHONIOENCODING=utf-8",
-                "--mount", self.mount(Path(root), "", self.readonly_workspace)]
-        for spec in self.masks(root):
-            line += ["--mount", spec]
+                "--mount", self.mount(root, "", self.readonly_workspace)]
+        for relative in self.protected:
+            if (root / relative).exists():
+                line += ["--mount", self.mount(root / relative, relative, True)]
         return line + ["--workdir", "/workspace", "--entrypoint", argv[0], self.image, *argv[1:]], name
 
     def remove(self, name):
