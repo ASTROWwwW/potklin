@@ -29,6 +29,11 @@ REVIEW = (
 TOOL_ERRORS = (ValueError, PermissionError, OSError, UnicodeError, subprocess.SubprocessError)
 
 LEDGER_LIMIT = 3000
+# These execute without anyone calling them (CI, hooks, interpreter start-up): text planted in a workspace
+# must not be able to talk the model into creating one.
+AUTORUN_FOLDERS = {".circleci", ".devcontainer", ".githooks", ".husky"}
+AUTORUN_FILES = {".envrc", ".gitattributes", ".gitlab-ci.yml", ".pre-commit-config.yaml", "conftest.py",
+                 "sitecustomize.py", "usercustomize.py"}
 # Data a test runner leaves behind, which nothing executes.
 TEST_ARTIFACTS = {".coverage"}
 CALLS_PER_REPLY = 4
@@ -45,6 +50,19 @@ SYSTEM = (
     "Acceptance checks run when you finish; if they fail you get their output and must fix the cause. "
     "Never claim a security finding is proven."
 )
+
+
+def runs_by_itself(relative):
+    parts = relative.casefold().split("/")
+    github = any(a == ".github" and b in {"workflows", "actions"} for a, b in zip(parts, parts[1:]))
+    return github or bool(AUTORUN_FOLDERS & set(parts)) or parts[-1] in AUTORUN_FILES or parts[-1].endswith(".pth")
+
+
+def named(relative, only):
+    """The user wrote this path, or an auto-running folder holding it, in --only. A wildcard names nothing."""
+    literal = [p for p in only if not set("*?") & set(p)]
+    return any(acceptance.matches(relative, [p], allow=True) and (runs_by_itself(p) or p.count("/") == relative.count("/"))
+               for p in literal)
 
 
 def short(value, limit=200):
@@ -529,6 +547,8 @@ class _Run:
                     raise PermissionError("read-only path for this mission: " + relative)
                 if self.only and not acceptance.matches(relative, self.only, allow=True):
                     raise PermissionError("outside the writable paths of this mission: " + relative)
+                if runs_by_itself(relative) and not named(relative, self.only):
+                    raise PermissionError(f"{relative} would run by itself; only the user can allow it, with --only {relative}")
             written = [args[a] for a in FILE_WRITES[name]]
         snapshots = []
         try:
