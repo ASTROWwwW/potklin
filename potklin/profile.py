@@ -7,9 +7,10 @@ import json
 from pathlib import Path
 
 LISTS = ("mods", "only", "protect", "check", "holdout")
-NUMBERS = ("steps", "command_timeout")
-FLAGS = ("rollback_on_failure", "review")
-ALLOWED = (*LISTS, *NUMBERS, *FLAGS, "commands")
+NUMBERS = ("steps", "command_timeout", "max_minutes", "max_disk_mb")
+FLAGS = ("rollback_on_failure", "review", "isolate", "skills", "memory", "coverage")
+STRINGS = ("sandbox", "mode")
+ALLOWED = (*LISTS, *NUMBERS, *FLAGS, *STRINGS, "commands")
 
 
 def load(file, workspace):
@@ -32,6 +33,9 @@ def load(file, workspace):
     for key in FLAGS:
         if key in data and type(data[key]) is not bool:
             raise ValueError(f"profile key {key} must be true or false")
+    for key in STRINGS:
+        if key in data and not (isinstance(data[key], str) and data[key]):
+            raise ValueError(f"profile key {key} must be a non-empty string")
     if "commands" in data and not isinstance(data["commands"], dict):
         raise ValueError("profile key commands must be an object: {name: [program, argument, ...]}")
     return data

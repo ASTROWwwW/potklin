@@ -20,7 +20,7 @@ def review(workspace, path):
             rel=str(Path(base,name).relative_to(workspace.root))
             try:
                 tree=ast.parse(workspace.read(rel)["text"])
-            except (OSError,ValueError,PermissionError,UnicodeError,SyntaxError,RecursionError):
+            except (OSError,ValueError,PermissionError,UnicodeError,SyntaxError,RecursionError,MemoryError):
                 skipped+=1
                 continue
             parsed+=1

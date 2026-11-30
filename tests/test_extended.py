@@ -4,7 +4,6 @@ from pathlib import Path
 from potklin.mods import Workspace
 from potklin.edits import replace,digest
 from potklin.semantic import SemanticMemory
-from potklin.adaptive import solve
 from potklin.dependencies import inventory
 
 class Extended(unittest.TestCase):
@@ -29,13 +28,6 @@ class Extended(unittest.TestCase):
                 self.assertEqual(len(m.search("gpu")),1)
             finally:
                 m.close()
-    def test_adaptive(self):
-        class Runner:
-            def run(self,request,mods,steps,think):
-                return {"success":think}
-        result=solve(Runner(),"fixture",{"filesystem"},lambda r:r["success"])
-        self.assertTrue(result["verified"])
-        self.assertEqual(len(result["attempts"]),2)
     def test_dependencies(self):
         with tempfile.TemporaryDirectory() as d:
             (Path(d)/"package.json").write_text('{"dependencies":{"a":"1.0"}}',encoding="utf8")

@@ -11,7 +11,7 @@ MANIFESTS = (
     Manifest("filesystem","1.2",("files.read","files.read_lines","files.list","files.search","files.replace","files.write","files.create","files.move","files.remove")),
     Manifest("cyber","1.1",("cyber.audit","cyber.ast_review")),
     Manifest("documents","1.0",("documents.html",)),
-    Manifest("coding","1.1",("coding.symbols","coding.dependencies","coding.git")),
+    Manifest("coding","1.2",("coding.overview","coding.find_symbol","coding.references","coding.symbols","coding.dependencies","coding.git")),
     Manifest("windows","1.1",("windows.launch","windows.status")),
 )
 

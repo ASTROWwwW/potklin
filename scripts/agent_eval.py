@@ -10,13 +10,19 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from potklin import resources
+from potklin.app import assemble, guidance, project_scope
+from potklin.memory import Memory
+from potklin.orchestrator import Contract
 from potklin.core import Journal
 from potklin.execution import CommandSet
 from potklin.mission import MissionRunner
 from potklin.mods import Workspace, build_registry
 from potklin.ollama import Ollama
+from potklin.watchdog import ResourceSuspend
 from scripts.agent_eval_fresh import FRESH
 from scripts.agent_eval_heldout import HELDOUT
+from scripts.bench_watch import STOPPED, watching
 
 
 def bugfix(variant):
@@ -174,7 +180,7 @@ def grade(task, root, workdir):
     return run_python(root, str(oracle_file)).returncode == 0
 
 
-def run_one(name, variant, model, args, workdir):
+def run_one(name, variant, model, args, workdir, watch=None):
     root = Path(workdir, "workspace")
     root.mkdir()
     task = TASKS[name](variant)
@@ -184,12 +190,30 @@ def run_one(name, variant, model, args, workdir):
     started = time.monotonic()
     try:
         context = getattr(args, "context", 24576)
-        runner = MissionRunner(build_registry(root, commands), journal, model, Workspace(root), commands,
-                               context_budget=(context - 6000) * 2)
-        result = runner.run(task["request"], {"filesystem", "coding", "commands"}, args.steps, args.think,
-                            allow_write=True, checks=["command:test"], protect=task["protect"],
-                            only=task["scope"] if getattr(args, "guarded", False) else (),
-                            review=getattr(args, "review", False))
+        only = task["scope"] if getattr(args, "guarded", False) else ()
+        if getattr(args, "mode", None):
+            # The same total of model replies in every mode, planning included.
+            mods = ["coding", "commands", "filesystem"]
+            if getattr(args, "memory_notes", None):
+                # Notes written apart from the tasks they are evaluated on; without them memory has nothing to recall.
+                for note in json.loads(Path(args.memory_notes).read_text(encoding="utf-8")).get(name, []):
+                    Memory(journal.db).add("evaluation notes", note, "project", project_scope(root))
+            advice, _ = guidance(journal, root, task["request"], mods, [] if getattr(args, "skills", False) else None,
+                                 bool(getattr(args, "memory_notes", None)))
+            orchestrator = assemble(model, journal, root, commands, context,
+                                    watchdog=watch.dog if watch else None)
+            result = orchestrator.start(Contract(
+                task["request"], mods, args.mode, args.steps, args.think, allow_write=True, only=list(only),
+                protect=list(task["protect"]), checks=["command:test"], review=getattr(args, "review", False),
+                guidance=advice, coverage=getattr(args, "coverage", False)))
+        else:
+            if watch:
+                commands.abort = watch.dog.critical
+            runner = MissionRunner(build_registry(root, commands), journal, model, Workspace(root), commands,
+                                   context_budget=(context - 6000) * 2, watchdog=watch.dog if watch else None)
+            result = runner.run(task["request"], {"filesystem", "coding", "commands"}, args.steps, args.think,
+                                allow_write=True, checks=["command:test"], protect=task["protect"], only=only,
+                                review=getattr(args, "review", False))
     finally:
         journal.close()
     if task["oracle"] is None:
@@ -198,7 +222,14 @@ def run_one(name, variant, model, args, workdir):
         oracle = grade(task, root, workdir)
     row = {"task": name, "variant": variant, "status": result["status"], "verified": result["verified"], "oracle": oracle,
            "false_proof": result["verified"] and (task["oracle"] is None or not oracle), "steps": len(result["observations"]),
-           "seconds": round(time.monotonic() - started, 1), "changes": result["changes"], "error": result["error"]}
+           "seconds": round(time.monotonic() - started, 1), "changes": result["changes"], "error": result["error"],
+           "outcome": result["outcome"], "mode": getattr(args, "mode", None),
+           "model_calls": result["metrics"]["model_calls"], "by_kind": result["metrics"]["by_kind"],
+           "prompt_tokens": sum(k.get("prompt_tokens", 0) for k in result["metrics"]["by_kind"].values()),
+           "output_tokens": sum(k.get("output_tokens", 0) for k in result["metrics"]["by_kind"].values()),
+           "coverage": result["verdict"].get("coverage", {}).get("status"),
+           "verification_seconds": result["metrics"]["verification_seconds"],
+           "attempts": [a["task"] for a in result.get("attempts", [])]}
     if args.trace and not (oracle and not row["false_proof"]):
         row["trace"] = [{k: (v[:300] if isinstance(v, str) else v) for k, v in o.items()} for o in result["observations"]]
     return row
@@ -217,20 +248,39 @@ def main():
     parser.add_argument("--guarded", action="store_true", help="restrict writes to the files each task needs (--only)")
     parser.add_argument("--trace", action="store_true", help="include observations of failed runs")
     parser.add_argument("--min-pass", type=float, default=1.0)
+    parser.add_argument("--mode", choices=["standard", "auto", "deep"], help="run through the orchestrator")
+    parser.add_argument("--skills", action="store_true", help="with --mode: load the matching skills")
+    parser.add_argument("--coverage", action="store_true", help="with --mode: require requirement coverage")
+    parser.add_argument("--memory-notes", help="with --mode: JSON {task: [notes]} written independently of the tasks")
+    parser.add_argument("--allow-busy", action="store_true", help="measure even on a saturated machine")
     args = parser.parse_args()
     args.tasks = args.tasks or SUITES[args.suite]
     model = Ollama(args.model, context=args.context, timeout=600)
-    rows = []
-    for variant in args.variants:
-        for name in args.tasks:
-            with tempfile.TemporaryDirectory() as workdir:
-                rows.append(run_one(name, variant, model, args, workdir))
-            print(json.dumps(rows[-1], ensure_ascii=False), flush=True)
+    ready = resources.preflight(model.vram_held())
+    if not ready["ready"] and not args.allow_busy:
+        print(json.dumps({"stopped": "machine not ready; timings would mean nothing", "reasons": ready["reasons"]}))
+        return 3
+    rows, stopped = [], None
+    try:
+        with watching() as watch:
+            watch.admit()
+            watch.guard(model)
+            for variant in args.variants:
+                for name in args.tasks:
+                    watch.between(model.unload)
+                    with tempfile.TemporaryDirectory() as workdir:
+                        rows.append(run_one(name, variant, model, args, workdir, watch))
+                    print(json.dumps(rows[-1], ensure_ascii=False), flush=True)
+    except ResourceSuspend as error:
+        stopped = str(error)
+        print(json.dumps({"stopped": stopped}), flush=True)
+    if not rows:
+        return STOPPED if stopped else 0
     passed = sum(r["oracle"] for r in rows)
     false_proofs = sum(r["false_proof"] for r in rows)
-    print(json.dumps({"summary": "agent_eval", "suite": args.suite, "model": args.model, "think": args.think, "guarded": args.guarded, "review": args.review, "passed": passed, "total": len(rows),
+    print(json.dumps({"summary": "agent_eval", "ready_at_start": ready["ready"], "mode": args.mode, "suite": args.suite, "model": args.model, "think": args.think, "guarded": args.guarded, "review": args.review, "passed": passed, "total": len(rows),
                       "false_proofs": false_proofs, "median_seconds": sorted(r["seconds"] for r in rows)[len(rows) // 2]}))
-    return int(passed < args.min_pass * len(rows))
+    return STOPPED if stopped else int(passed < args.min_pass * len(rows))
 
 
 if __name__ == "__main__":

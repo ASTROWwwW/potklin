@@ -82,7 +82,9 @@ class Agent(unittest.TestCase):
     def test_work_done_without_finish_is_still_checked(self):
         model = Script(call("files.read", path="calc.py"), self.fix())
         result = self.run_agent(model, steps=2, allow_write=True, checks=["command:test"])
-        self.assertEqual((result["status"], result["verified"]), ("verified", True))
+        # The checks ran and pass, but the model never finished: evidence, not a success.
+        self.assertEqual((result["status"], result["verified"], result["checks"][0]["passed"]),
+                         ("partially_verified", False, True))
 
     def test_writes_need_permission(self):
         model = Script(self.fix(), self.fix(), self.fix())

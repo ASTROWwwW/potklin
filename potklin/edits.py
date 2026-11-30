@@ -11,9 +11,9 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def write_atomic(target, data, expected_sha256=None):
+def write_atomic(target, data, expected_sha256=None, prefix=".potklin-"):
     """Replace target in one step, keeping its permissions."""
-    fd, name = tempfile.mkstemp(prefix=".potklin-", dir=target.parent)
+    fd, name = tempfile.mkstemp(prefix=prefix, dir=target.parent)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)

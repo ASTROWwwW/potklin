@@ -20,5 +20,8 @@ potklin = "potklin.__main__:main"
 [tool.setuptools]
 packages = ["potklin"]
 
+[tool.setuptools.package-data]
+potklin = ["skillpacks/*/SKILL.md"]
+
 [tool.setuptools.dynamic]
 version = { attr = "potklin.__version__" }

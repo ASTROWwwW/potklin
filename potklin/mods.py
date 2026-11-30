@@ -10,12 +10,13 @@ from .windows import status
 from .review import review
 from .manifests import validate
 from .codeinspect import symbols
+from .index import ProjectIndex
 from .documents import inspect as inspect_html
 from .search import search
 from .dependencies import inventory
 from .edits import MAX_FILE, overwrite, replace, digest
 from .file_actions import create, move, remove
-from .gitmod import inspect as inspect_git
+from .gitmod import CREDENTIAL_NAMES, inspect as inspect_git
 
 # Writing there can run code outside the mission (git hooks, editor tasks) or alter agent state.
 PROTECTED_NAMES = {".git", ".potklin", ".vscode", ".idea"}
@@ -26,7 +27,7 @@ DEVICE_NAME = re.compile(r"(?i)con|prn|aux|nul|conin\$|conout\$|clock\$|(com|lpt
 
 def is_protected_name(part):
     name = part.casefold()
-    return name in PROTECTED_NAMES or name == ".env" or (name.startswith(".env.") and name != ".env.example")
+    return name in PROTECTED_NAMES or name in CREDENTIAL_NAMES or name == ".env" or (name.startswith(".env.") and name != ".env.example")
 
 
 class Workspace:
@@ -159,6 +160,10 @@ def build_registry(root, commands=None):
     observe("files.search", "filesystem", "Find literal text (case-insensitive) in one file or in all files under a directory. Returns line numbers.", ("path", "query"), lambda path, query: search(w, path, query))
     observe("cyber.audit", "cyber", "Read-only Python source pattern review of a directory", ("path",), w.audit)
     observe("cyber.ast_review", "cyber", "Review the Python AST of a directory for security leads", ("path",), lambda path: review(w, path))
+    project = ProjectIndex(w)
+    observe("coding.overview", "coding", "Map a folder: each source file with its main definitions. Start here in an unfamiliar project; path '.' is the root.", ("path",), lambda path: project.overview(path))
+    observe("coding.find_symbol", "coding", "Find where a function, class or type is defined, across the whole project.", ("name",), project.find_symbol)
+    observe("coding.references", "coding", "List the lines that use one identifier, across the whole project.", ("name",), project.references)
     observe("coding.symbols", "coding", "Check the Python syntax of one file and list its symbols", ("path",), lambda path: symbols(w, path))
     observe("coding.dependencies", "coding", "Inventory a local dependency manifest file", ("path",), lambda path: inventory(w, path))
     observe("coding.git", "coding", "Show git status and the uncommitted diff of a repository directory", ("path",), lambda path: inspect_git(w, path))

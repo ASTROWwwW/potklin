@@ -51,9 +51,10 @@ def validate(checks, workspace, commands):
 
 
 def evaluate(checks, workspace, commands=None):
-    results = []
-    for check in checks:
-        detail = ""
+    results = [None] * len(checks)
+    # Commands can change files, so the file checks look at what they left behind.
+    for index in sorted(range(len(checks)), key=lambda i: checks[i].kind != "command"):
+        check, detail = checks[index], ""
         try:
             if check.kind == "command":
                 run = commands.run(check.target)
@@ -68,7 +69,7 @@ def evaluate(checks, workspace, commands=None):
                 passed = digest(workspace.load(check.target)) == check.value.lower()
         except (OSError, ValueError) as error:
             passed, detail = False, type(error).__name__
-        results.append({"check": check.label, "passed": passed, "detail": detail})
+        results[index] = {"check": check.label, "passed": passed, "detail": detail}
     return results
 
 

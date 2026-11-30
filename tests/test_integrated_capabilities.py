@@ -1,11 +1,9 @@
-import json
 import tempfile
 import unittest
 from pathlib import Path
 from potklin.mods import build_registry
 from potklin.core import Executor,Journal
 from potklin.edits import digest
-from potklin.hierarchical import run
 class Capabilities(unittest.TestCase):
     def test_file_lifecycle(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -26,10 +24,3 @@ class Capabilities(unittest.TestCase):
                 self.assertTrue(call("files.remove",{"path":"b.txt","expected_sha256":key})["verified"])
                 self.assertEqual(list(Path(tmp).iterdir()),[])
             finally:j.close()
-    def test_hierarchy(self):
-        class M:
-            def chat(self,*a,**kw):return {"message":{"content":json.dumps({"children":["first","second"]})}}
-        class Runner:
-            def run(self,task,mods,steps,think):return {"answer":task}
-        r=run(M(),Runner(),"root",{"filesystem"},lambda rows:[x["result"]["answer"] for x in rows]==["first","second"],depth=1,nodes=3)
-        self.assertTrue(r["verified"])

@@ -4,10 +4,7 @@ import threading
 import queue
 import tkinter as tk
 from tkinter import ttk
-from .core import Journal
-from .mods import build_registry
-from .mission import MissionRunner
-from .ollama import Ollama
+from .app import read_only_mission
 
 def launch(workspace,model,journal):
     root=tk.Tk()
@@ -24,17 +21,11 @@ def launch(workspace,model,journal):
             return
         button.configure(state="disabled")
         def worker():
-            j=None
             try:
-                j=Journal(journal)
-                # Thinking alone may use 8192 output tokens, so the default 8192 window is too small.
-                result=MissionRunner(build_registry(workspace),j,Ollama(model,context=24576)).run(text,{"filesystem","coding","cyber","documents"},10,True)
+                result=read_only_mission(workspace,model,journal,text)
                 events.put(json.dumps(result,ensure_ascii=False,indent=2))
             except Exception as e:
                 events.put(type(e).__name__+": "+str(e))
-            finally:
-                if j:
-                    j.close()
         threading.Thread(target=worker,daemon=True).start()
     button=ttk.Button(root,text="Run read-only mission",command=run)
     button.pack(pady=8)

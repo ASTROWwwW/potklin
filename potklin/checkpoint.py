@@ -106,6 +106,29 @@ class Checkpoints:
     def known(self, mission):
         return self.db.execute("SELECT 1 FROM checkpoints WHERE mission=? LIMIT 1", (mission,)).fetchone() is not None
 
+    def written(self, mission):
+        """Every path a file tool of the mission recorded, whether or not it still differs."""
+        return [path for (path,) in self.db.execute("SELECT DISTINCT path FROM checkpoints WHERE mission=?", (mission,))]
+
+    def supersede(self, mission, paths):
+        """Someone else now owns these files: rolling the mission back must stop short of their version.
+
+        The earlier pre-images are kept under another name, since they may be the only copy.
+        """
+        rows = self.db.execute("SELECT seq,root,path FROM checkpoints WHERE mission=?", (mission,)).fetchall()
+        if not rows:
+            return
+        key = keyer(Workspace(rows[0][1]).root)
+        taken = {key(p) for p in paths}
+        self.db.executemany("UPDATE checkpoints SET mission=? WHERE seq=?",
+                            [(mission + ":superseded", seq) for seq, _, path in rows if key(path) in taken])
+        self.db.commit()
+
+    def altered(self, mission):
+        """Files that existed before the mission and are now different or gone."""
+        return sorted(i["path"] for i in self._pending(mission)[1]
+                      if i["before"] is not None and i["current"] != i["original"])
+
     def paths(self, mission):
         """Files whose content now differs from what it was before the mission."""
         return sorted(item["path"] for item in self._pending(mission)[1] if item["current"] != item["original"])
@@ -133,8 +156,13 @@ class Checkpoints:
         text = "\n".join(chunks)
         return text if len(text) <= limit else text[:limit] + "\n[diff truncated]"
 
-    def _pending(self, mission):
-        rows = self.db.execute("SELECT root,path,before,mode,new_dirs,after,done FROM checkpoints WHERE mission=? ORDER BY seq", (mission,)).fetchall()
+    def mark(self, mission):
+        """A point in a mission that a later rollback can return to."""
+        return self.db.execute("SELECT COALESCE(MAX(seq),0) FROM checkpoints WHERE mission=?", (mission,)).fetchone()[0]
+
+    def _pending(self, mission, since=0):
+        rows = self.db.execute("SELECT root,path,before,mode,new_dirs,after,done FROM checkpoints WHERE mission=? AND seq>? ORDER BY seq",
+                               (mission, since)).fetchall()
         if not rows:
             return None, [], set()
         workspace = Workspace(rows[0][0])
@@ -151,9 +179,9 @@ class Checkpoints:
             item["current"] = state(workspace, item["path"])
         return workspace, list(items.values()), new_dirs
 
-    def rollback(self, mission, force=False):
+    def rollback(self, mission, force=False, since=0):
         """All or nothing unless forced: a file edited after the mission blocks the whole rollback."""
-        workspace, items, new_dirs = self._pending(mission)
+        workspace, items, new_dirs = self._pending(mission, since)
         if workspace is None:
             raise ValueError("no checkpoint for this mission")
         key = keyer(workspace.root)
@@ -223,7 +251,7 @@ class Checkpoints:
         # Keep the pre-images of whatever could not be restored: they may be the only copy.
         for item in items:
             if item["path"] not in unrestored:
-                self.db.executemany("DELETE FROM checkpoints WHERE mission=? AND path=?",
-                                    [(mission, path) for path in item["paths"]])
+                self.db.executemany("DELETE FROM checkpoints WHERE mission=? AND path=? AND seq>?",
+                                    [(mission, path, since) for path in item["paths"]])
         self.db.commit()
         return {"restored": sorted(restored), "conflicts": conflicts, "unrestored": sorted(unrestored)}

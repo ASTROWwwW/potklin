@@ -3,8 +3,11 @@ import os
 import subprocess
 from .programs import find_program
 
+# Well-known places for credentials.
+CREDENTIAL_NAMES = {".netrc", "_netrc", ".git-credentials", ".pypirc", ".npmrc", ".ssh", ".aws", ".azure", ".gnupg",
+                    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"}
 # Everything the file tools refuse to read must stay out of diffs too.
-HIDDEN = (".env", ".env.*", ".vscode", ".idea", ".potklin")
+HIDDEN = (".env", ".env.*", ".vscode", ".idea", ".potklin", *sorted(CREDENTIAL_NAMES))
 
 
 def inspect(workspace, path):
