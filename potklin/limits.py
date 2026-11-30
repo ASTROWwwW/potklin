@@ -9,13 +9,32 @@ MAX_DISK_BYTES = 100 * 2**30
 DISK_INTERVAL = 2.0
 
 
+def transient(path):
+    """A refusal that does not repeat, as for a folder being deleted, is churn rather than something unreadable."""
+    if path is None:
+        return False
+    for attempt in range(2):
+        try:
+            if os.path.isdir(path):
+                os.scandir(path).close()
+            else:
+                os.lstat(path)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            if not attempt:
+                time.sleep(0.05)
+    return False
+
+
 def size_of(root):
     """(bytes, partial). Folders that vanish during the walk are ordinary; ones that cannot be read make it partial.
     Links are not followed."""
     total, unread = 0, []
 
     def skipped(error):
-        if not isinstance(error, FileNotFoundError):
+        if not isinstance(error, FileNotFoundError) and not transient(error.filename):
             unread.append(error)
 
     for base, folders, names in os.walk(root, followlinks=False, onerror=skipped):

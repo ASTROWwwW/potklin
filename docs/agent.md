@@ -118,6 +118,39 @@ it does not count that memory as free.
 `potklin doctor` shows whether the machine is idle enough to benchmark. See
 [the diagnosis that motivated it](inference-diagnosis.md). It is off by default until measured on more conditions.
 
+## Requirement coverage
+
+Passing your checks does not show that the stated requirements are met. `--coverage` (with `--allow-exec` and declared
+commands) adds this, before the agent acts:
+
+1. requirements are extracted by code: every sentence of the docstrings of the Python functions in scope (the `.py`
+   files named by `--only`, else by the request), plus the sentences of the request;
+2. the model writes input and expected outcome cases for them in two separate passes, one ordinary and one hostile,
+   seeing signatures and docstrings but never the implementation. Cases are data run by a fixed harness; no generated
+   code is executed;
+3. cases that are ill-formed or contradict each other are dropped, and a set that a stuck function would pass is
+   reported as weak. When a docstring says that anything else raises, accepted inputs are damaged (signs, padding,
+   trailing text, repetition) and must raise;
+4. after the mission they run under the same sandbox and limits. The agent never sees them and cannot change them.
+
+`verdict.coverage` is reported apart from `verdict.checks`: `passed`, `incomplete` (some requirement has no usable
+case), `failed`, or `not_assessed`. **Coverage can only lower a verdict.** A failed case gives `requirements_failed`,
+is never retried, and never rolls your files back: the criteria come from a model and can be wrong, so read the
+`failed` list. Request sentences that no function call can show are listed as `unchecked_request`. Only top-level
+documented Python functions are covered. The code under test runs in the same process as the harness, so hostile
+code could forge its report, as with any in-process test.
+
+## Memory watch
+
+Missions watch memory every 5 seconds until they end (`--no-watch` turns it off): free memory, free commit, video
+memory, shared GPU memory and pages read back from disk. Two readings in a row below a threshold change the level; it
+takes three better ones to leave it. At the critical level (`--min-commit-gb`, default 1.5, `--min-ram-gb`, default 2)
+the reply in progress is dropped, a running command is killed, and before the next request the model loaded by
+`--adaptive` is released and the mission waits up to 60 s. If memory stays low, or turns critical a third time, the
+mission is `suspended`: nothing is judged, and `potklin resume` continues it. A reply can only be dropped between
+chunks; while the engine is silent, the request timeout applies. Without `--adaptive`, the engine keeps the model
+loaded. `result.memory_watch` reports the extremes and level changes.
+
 ## Large projects
 
 With the `coding` mod the model has `coding.overview` (a bounded map of a folder with main definitions),

@@ -7,13 +7,15 @@ Deciding what to do next is plain code; the model is asked only to plan and to w
 import hashlib
 import json
 import re
+import sys
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from itertools import islice
 from . import checks as acceptance
-from . import tree, verdict
+from . import coverage, tree, verdict
 from .checkpoint import Checkpoints
+from .execution import CommandSet
 from .index import ProjectIndex
 from .limits import Limits
 from .mission import TEST_ARTIFACTS, Carry
@@ -31,6 +33,8 @@ DIRECT_STEPS = 20
 TASK_STEPS = 10
 VERIFY_RESERVE = 6
 MAX_DEPTH = 1
+INTERRUPTING = {"failed", "suspended"}
+COVERAGE_OUTPUT = 200_000
 LISTING_LIMIT = 150
 MAP_LIMIT = 4000
 REPORT_LIMIT = 600
@@ -60,6 +64,8 @@ class Contract:
     max_disk_mb: int = 2048
     # Skills and memory notes chosen before the run. Advice only: it is shown to the model and grants nothing.
     guidance: str = ""
+    # Write independent acceptance cases for the documented requirements before the mission, run them after it.
+    coverage: bool = False
 
 
 class RunStore:
@@ -81,7 +87,7 @@ class RunStore:
 
     def describe(self, identifier):
         """Everything kept about one run, for a person: request, constraints, plan, evidence and budgets."""
-        state = self.load(identifier)
+        state = Orchestrator.upgrade(self.load(identifier))
         contract = state["contract"]
         permissions = {k: contract[k] for k in ("allow_write", "allow_delete", "only", "protect", "mods")}
         constraints = {k: contract[k] for k in ("mode", "checks", "review", "rollback_on_failure", "max_seconds",
@@ -128,10 +134,10 @@ def failure_report(result):
 
 
 class Timed:
-    """Counts what planning costs."""
+    """Counts what planning, or writing criteria, costs."""
 
-    def __init__(self, model, metrics):
-        self.model, self.metrics = model, metrics
+    def __init__(self, model, metrics, kind="plan"):
+        self.model, self.metrics, self.kind = model, metrics, kind
 
     def chat(self, messages, **options):
         started, reply, problem = time.monotonic(), None, None
@@ -142,7 +148,7 @@ class Timed:
             problem = error
             raise
         finally:
-            self.metrics.model_call("plan", messages, None, time.monotonic() - started, reply, problem)
+            self.metrics.model_call(self.kind, messages, None, time.monotonic() - started, reply, problem)
 
 
 class Orchestrator:
@@ -167,6 +173,9 @@ class Orchestrator:
             raise ValueError("steps must be 1..200")
         if mode["plan"] == "never" and budget > 50:
             raise ValueError("this mode is a single attempt: steps must be 1..50")
+        if contract.coverage and self.runner.commands is None:
+            raise PermissionError("requirement coverage runs the workspace code: it needs declared commands and "
+                                  "permission to execute")
         contract.commands = commands_digest(self.runner.commands)
         root_for_limits = self.runner.workspace.root if self.runner.workspace else None
         self.limits = Limits(root_for_limits, contract.max_seconds, contract.max_disk_mb * 2**20)
@@ -209,6 +218,8 @@ class Orchestrator:
             touched = sorted(set(effects["created"] + effects["modified"] + effects["deleted"]) - TEST_ARTIFACTS)
             if touched:
                 state["integrity"].append("the first run of the checks created or changed files: " + ", ".join(touched)[:300])
+        if contract.get("coverage"):
+            self.write_criteria(state)
         state["inflight"] = None
         state["phase"] = "plan" if mode["plan"] == "first" else "direct"
 
@@ -410,9 +421,12 @@ class Orchestrator:
         """After a verifying attempt: stop, ask for a plan, or repair."""
         if self.verifier is not None and result["status"] in verdict.KEEPS_CHANGES:
             self.consult(result)
+        if state["contract"].get("coverage") and result["status"] in {"verified", "partially_verified"}:
+            # Final, like a holdout: a retry after seeing which hidden case failed would leak it.
+            self.cover(state, result)
         self.last = result
-        if result["status"] == "failed":
-            # The model or a tool went down: nothing was decided, so the same phase can run again.
+        if result["status"] in INTERRUPTING:
+            # The model or a tool went down, or memory ran short: nothing was decided, the phase can run again.
             state.update(status="interrupted", outcome=result["status"])
             return
         state["outcome"] = result["status"]
@@ -432,6 +446,54 @@ class Orchestrator:
             return
         state["phase"] = after
         self.decide(state, origin, "continue with " + after, result["status"])
+
+    def documented(self, contract):
+        """The Python files the mission is about: those --only names, else those the request names."""
+        named = [p for p in contract["only"] if p.endswith(".py") and not set("*?") & set(p)]
+        if not named:
+            named = [m for m in re.findall(r"[\w./-]+\.py\b", contract["request"]) if "test" not in m.casefold()]
+        return coverage.targets(self.runner.workspace, list(dict.fromkeys(named)))
+
+    def run_python(self, argv):
+        """The interpreter, in the workspace, under the same isolation and ceilings as the mission's commands."""
+        commands = self.runner.commands
+        interpreter = "python" if commands.sandbox is not None else sys.executable
+        runner = CommandSet(commands.root, {"coverage": [interpreter, *argv]}, min(commands.timeout, 120),
+                            commands.sandbox)
+        runner.limits, runner.abort, runner.tail = self.limits, commands.abort, COVERAGE_OUTPUT
+        return runner.run("coverage")["output"]
+
+    def write_criteria(self, state):
+        """Before the agent does anything. Kept with the run, outside the workspace: the agent cannot reach it."""
+        found = self.documented(state["contract"])
+        wanted = coverage.requirements(found, state["contract"]["request"])
+        if not found:
+            state["criteria"] = {"requirements": wanted, "cases": [], "contested": [], "weak": [], "rejected": 0,
+                                 "model_calls": 0, "baseline": []}
+            self.decide(state, "baseline", "coverage not assessed", "no documented Python function in scope")
+            return
+        criteria = coverage.generate(Timed(self.planner, self.runner.metrics, "specify"), found, wanted)
+        state["steps_used"] += criteria["model_calls"]
+        criteria["baseline"] = coverage.execute(criteria["cases"], self.run_python)
+        state["criteria"] = criteria
+        self.decide(state, "baseline", f"{len(criteria['cases'])} independent cases for {len(wanted)} requirements",
+                    f"{criteria['rejected']} ill-formed, {len(criteria['contested'])} contested requirements")
+
+    def cover(self, state, result):
+        """Run the criteria on what the mission produced. They can only lower the verdict."""
+        criteria = state["criteria"]
+        if criteria["cases"]:
+            results = coverage.execute(criteria["cases"], self.run_python)
+            found = coverage.report(criteria, results, criteria["baseline"])
+        else:
+            found = coverage.report(criteria, [])
+        result["verdict"]["coverage"] = found
+        status = result["status"]
+        if found["status"] == "failed":
+            status = "requirements_failed"
+        elif found["status"] != "passed" and status == "verified":
+            status = "partially_verified"
+        result.update(status=status, outcome=verdict.OUTCOMES.get(status, "failed"), verified=status == "verified")
 
     def consult(self, result):
         """An external verifier can refuse any success, and can prove one that no check covered."""
@@ -518,8 +580,8 @@ class Orchestrator:
         before = self.checkpoints.mark(state["id"])
         result = self.attempt(state, task["id"], request, min(TASK_STEPS, self.left(state) - VERIFY_RESERVE),
                               writes=task["writes"], think=mode["think"], notes=self.notes(state, set(task["depends"])))
-        if result["status"] == "failed":
-            state.update(status="interrupted", outcome="failed")
+        if result["status"] in INTERRUPTING:
+            state.update(status="interrupted", outcome=result["status"])
             self.last = result
             return
         if result["status"] in {"protected_modified", "checkpoint_failed"}:
@@ -599,6 +661,7 @@ class Orchestrator:
                 and result["status"] not in verdict.KEEPS_CHANGES):
             result["rollback"] = self.checkpoints.rollback(state["id"])
         self.store.save(state)
+        result["verdict"].setdefault("coverage", {"status": "not_assessed"})
         result["metrics"] = self.runner.metrics.summary(self.measured)
         result.update(run=state["id"], mode=contract["mode"], resumable=interrupted, steps_used=state["steps_used"],
                       stop_reason=state.get("stop_reason"), attempts=list(islice(state["attempts"], 100)),

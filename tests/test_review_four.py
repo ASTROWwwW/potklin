@@ -115,9 +115,10 @@ class Reloads(unittest.TestCase):
         self.ask(governor)
         self.ask(governor)
         self.readings.update(ram_free_gb=2.0, commit_free_gb=1.0)
-        with self.assertRaises(placement.ResourceExhausted):
-            self.ask(governor)
-        self.assertEqual(len(client.sent), 3)
+        self.ask(governor)
+        # The move is refused: nothing is unloaded and the layout that holds stays.
+        self.assertEqual(([layers for _, layers in client.sent], client.unloads), ([24] * 4, 0))
+        self.assertIn("needed to load", governor.history[-1]["reason"])
 
     def test_the_missions_own_deadline_is_not_a_reason_to_reload(self):
         client = FakeClient([20, None])
@@ -171,7 +172,7 @@ class AfterTheVerdict(Isolated):
                 call("files.read", path="calc.py"), call("files.replace", path="calc.py", old="a - b", new="a + b"), DONE)), \
                 redirect_stdout(out), redirect_stderr(StringIO()):
             code = main(["--workspace", str(self.root), "--journal", str(Path(self.tmp.name) / "j.sqlite3"), "mission",
-                         "fix add so that token: str still works", "--allow-write", "--no-review", "--memory",
+                         "fix add, the old setting was password=hunterZq9 by the way", "--allow-write", "--no-review", "--memory",
                          "--commands", str(commands), "--allow-exec", "--check", "command:test"])
         result = json.loads(out.getvalue())
         self.assertEqual((code, result["verified"]), (0, True))

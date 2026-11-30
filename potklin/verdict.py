@@ -5,11 +5,11 @@ Execution, checks, holdout, review and integrity are separate facts. `verified` 
 
 EXECUTION = {"checks_passed": "completed", "model_finished_unverified": "completed", "verification_failed": "completed",
              "budget_exhausted": "budget_exhausted", "invalid_action": "stalled", "repeated_action": "stalled",
-             "limit_exceeded": "limit_exceeded", "failed": "error"}
-OUTCOMES = {"verified": "verified", "partially_verified": "partial", "checks_passed_non_discriminating": "unverified",
+             "limit_exceeded": "limit_exceeded", "suspended": "suspended", "failed": "error"}
+OUTCOMES = {"requirements_failed": "failed", "verified": "verified", "partially_verified": "partial", "checks_passed_non_discriminating": "unverified",
             "model_finished_unverified": "unverified", "budget_exhausted": "blocked", "invalid_action": "blocked",
-            "repeated_action": "blocked", "limit_exceeded": "blocked"}
-KEEPS_CHANGES = {"verified", "partially_verified", "checks_passed_non_discriminating", "model_finished_unverified"}
+            "repeated_action": "blocked", "limit_exceeded": "blocked", "suspended": "blocked"}
+KEEPS_CHANGES = {"verified", "partially_verified", "requirements_failed", "checks_passed_non_discriminating", "model_finished_unverified"}
 
 
 def passed(results):

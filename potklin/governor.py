@@ -28,7 +28,8 @@ class Governor:
         self.watch = None
         self.collapsed = False
         self.avoid = set()
-        # True once a reply came from a load this manager asked for. Another program's model is left alone.
+        # True while a load this manager asked for, with nothing resident at the time, is still there. It is set
+        # before the request, since a load survives a reply that never arrives. Another program's model is left alone.
         self.owns = False
         self.history = []
 
@@ -55,7 +56,11 @@ class Governor:
     def configure(self, context, why):
         """Choose for the memory free now, counting what the current load would give back."""
         self.describe()
-        held = self.client.vram_held() if self.owns else 0
+        resident = self.client.vram_held()
+        if not resident:
+            # Nothing is loaded, whatever we asked for before: the engine may have evicted it.
+            self.owns = False
+        held = resident if self.owns else 0
         readings = self.sample()
         if "vram_total_mb" not in readings:
             self.history.append({"why": why, "choice": "unchanged", "reason": "video memory cannot be read"})
@@ -92,12 +97,16 @@ class Governor:
         elif self.collapsed:
             self.collapsed = False
             self.avoid.add(self.choice.name)
-            self.configure(context, "decode speed collapsed")
+            try:
+                self.configure(context, "decode speed collapsed")
+            except placement.ResourceExhausted as error:
+                # Optional: the slow load still works, and moving it would need memory that is not there.
+                self.history.append({"why": "kept the slow load", "choice": self.choice.name, "reason": str(error)})
         elif context != self.choice.context:
             self.configure(context, "context grew")
         request = {"think": think, "tokens": tokens, "structured": structured, "tools": tools}
         try:
-            reply = self.client.chat(messages, **request)
+            reply = self.send(messages, request)
         except ModelTimeout as error:
             past_deadline = self.client.not_after is not None and time.monotonic() >= self.client.not_after - 1
             # The mission's own ceiling, or nothing to change: reloading would not help.
@@ -108,12 +117,11 @@ class Governor:
             self.avoid.add(self.choice.name)
             if not self.configure(context, "reply timed out"):
                 raise error
-            reply = self.client.chat(messages, **request)
+            reply = self.send(messages, request)
         except RuntimeError as error:
             if ENGINE_CRASH not in str(error) or self.choice is None:
                 raise
             reply = self.after_crash(messages, request, context, error)
-        self.owns = self.choice is not None
         speed, collapsed = self.watch.observe(reply.get("eval_count"), reply.get("eval_duration", 0) / 1e9) \
             if self.watch else (None, False)
         if collapsed and len([h for h in self.history if h["why"] == "decode speed collapsed"]) < RECONFIGURATIONS:
@@ -130,14 +138,19 @@ class Governor:
         if not self.configure(context, "engine crashed"):
             self.history.append({"why": "engine crashed", "choice": self.choice.name, "reason": "no other placement"})
         try:
-            return self.client.chat(messages, **request)
+            return self.send(messages, request)
         except RuntimeError as again:
             if ENGINE_CRASH not in str(again):
                 raise
             raise placement.ResourceExhausted(f"the engine crashed twice: {str(again)[:300]}") from again
 
+    def send(self, messages, request):
+        if not self.owns and not self.client.vram_held():
+            self.owns = True
+        return self.client.chat(messages, **request)
+
     def release(self):
         """Give the memory back, if this manager is the one that took it."""
-        if self.owns:
+        if self.owns and self.client.vram_held():
             self.client.unload()
         self.owns, self.choice = False, None

@@ -4,6 +4,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from .watchdog import ResourceSuspend
 
 # Ollama answers HTTP 500 when it cannot parse a tool call the model wrote.
 # Deliberately narrow: other 500s, such as a model that fails to load, must stay visible failures.
@@ -40,6 +41,8 @@ class Ollama:
         self.deadline = max(deadline, timeout)
         # A time.monotonic() instant past which no reply is awaited: the mission's own ceiling.
         self.not_after = None
+        # Returns a reason to drop the reply right now, or None. Raised as ResourceSuspend.
+        self.abort = None
 
     def open(self, path, data=None):
         if path not in {"/api/tags", "/api/chat", "/api/ps", "/api/embed", "/api/show"}:
@@ -76,6 +79,10 @@ class Ollama:
         try:
             with self.open("/api/chat", body) as response:
                 for line in response:
+                    reason = self.abort() if self.abort is not None else None
+                    if reason:
+                        # Closing the stream stops the engine. Nothing ran on the partial reply.
+                        raise ResourceSuspend("reply dropped: " + reason)
                     if not line.strip():
                         continue
                     part = json.loads(line)

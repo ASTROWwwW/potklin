@@ -19,9 +19,16 @@ def history_budget(context):
     return max(4000, min(128000, (context - 6000) * 2))
 
 
-def assemble(model, journal, root, commands=None, context=24576, on_event=None):
+def assemble(model, journal, root, commands=None, context=24576, on_event=None, watchdog=None):
+    if watchdog is not None:
+        # The same watch drops a reply, kills a command and gates the next request.
+        client = getattr(model, "client", model)
+        if hasattr(client, "abort"):
+            client.abort = watchdog.critical
+        if commands is not None:
+            commands.abort = watchdog.critical
     runner = MissionRunner(build_registry(root, commands), journal, model, Workspace(root), commands, on_event,
-                           history_budget(context), Metrics(resources.sample))
+                           history_budget(context), Metrics(resources.sample), watchdog)
     return Orchestrator(runner, RunStore(journal.db))
 
 

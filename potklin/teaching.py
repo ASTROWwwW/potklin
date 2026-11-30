@@ -8,17 +8,18 @@ import json
 import re
 from pathlib import Path
 from . import skills
-from .memory import SECRET
+from .secrets_filter import redact_secrets
 
 BUNDLE_LIMIT = 12000
 MINIMUM_PAIRS = 10
 # A name followed by another separator may hold spaces; a final one ends at the first blank.
 HOME = re.compile(r"(?i)([a-z]:[\\/]+users[\\/]+|/home/|/users/)(?:[^\\/\"'\r\n]{1,64}(?=[\\/])|[^\\/\s\"']+)")
-ADDRESS = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+# Starts only at a token boundary and bounds each part, so a long word cannot make it quadratic.
+ADDRESS = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}@[\w-]{1,63}\.[\w.-]{1,190}")
 
 
 def redact(text):
-    text = ADDRESS.sub("[address removed]", HOME.sub(r"\1[user]", SECRET.sub("[secret removed]", text)))
+    text = ADDRESS.sub("[address removed]", HOME.sub(r"\1[user]", redact_secrets(text)))
     # The account name also appears on its own, in prompts and error messages.
     name = Path.home().name
     if len(name) < 3:

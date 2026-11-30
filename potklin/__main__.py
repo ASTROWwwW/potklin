@@ -17,6 +17,7 @@ from . import checks as acceptance
 from . import memory as notebook
 from . import skills, teaching
 from .app import assemble, governed, guidance, profiles_file, project_scope
+from .watchdog import Thresholds, Watchdog
 from .checkpoint import Checkpoints
 from .core import Executor, Journal
 from .execution import CommandSet
@@ -68,6 +69,13 @@ def parser():
     mission.add_argument("--holdout", action="append", default=[], help="check the model never sees, run once at the end")
     mission.add_argument("--protect", action="append", default=[], help="path or glob the mission must not change")
     mission.add_argument("--rollback-on-failure", action="store_true")
+    mission.add_argument("--coverage", action="store_true",
+                         help="write independent cases for the documented requirements before the mission and run them "
+                              "after it; needs --allow-exec")
+    mission.add_argument("--no-watch", action="store_true", help="do not watch memory during the mission")
+    mission.add_argument("--min-commit-gb", type=float, default=1.5,
+                         help="free commit memory below which the mission suspends")
+    mission.add_argument("--min-ram-gb", type=float, default=2.0, help="free memory below which the mission suspends")
     mission.add_argument("--adaptive", action="store_true",
                          help="fit GPU layers and context to the memory free now, and reconfigure if speed collapses")
     mission.add_argument("--vram-reserve-mb", type=int, default=1024, help="video memory --adaptive leaves free")
@@ -223,6 +231,7 @@ def mission_scope(a):
     a.isolate = a.isolate or scope.get("isolate", False)
     a.skills = a.skills or scope.get("skills", False)
     a.memory = a.memory or scope.get("memory", False)
+    a.coverage = a.coverage or scope.get("coverage", False)
     a.sandbox = a.sandbox or scope.get("sandbox")
     # A sandbox only ever mounts a clean copy: no mask can hide a secret under every spelling.
     a.isolate = a.isolate or bool(a.sandbox)
@@ -310,6 +319,21 @@ def memory_command(a, journal):
     return 0
 
 
+def watched(orchestrator, run):
+    """Watch memory for the whole of the run, and give the model's memory back at its end."""
+    watchdog = orchestrator.runner.watchdog
+    if watchdog is not None:
+        watchdog.start()
+    try:
+        result = run()
+    finally:
+        if watchdog is not None:
+            watchdog.stop()
+        release_model(orchestrator.runner.model)
+    result["memory_watch"] = watchdog.summary() if watchdog is not None else None
+    return result
+
+
 def release_model(model):
     if hasattr(model, "release"):
         try:
@@ -318,13 +342,21 @@ def release_model(model):
             print(f"[resources] the model could not be released: {error}", file=sys.stderr)
 
 
+def build_watchdog(a):
+    if getattr(a, "no_watch", False):
+        return None
+    commit, memory = getattr(a, "min_commit_gb", 1.5), getattr(a, "min_ram_gb", 2.0)
+    limits = Thresholds((max(6.0, commit), commit), (max(6.0, memory), memory))
+    return Watchdog(limits, on_event=progress)
+
+
 def build_orchestrator(a, journal, root, commands):
     if not 30 <= a.model_timeout <= 3600:
         raise ValueError("--model-timeout must be within 30..3600 seconds")
     model = Ollama(a.model, context=a.context, timeout=a.model_timeout)
     if getattr(a, "adaptive", False):
         model = governed(model, a.profiles or profiles_file(journal_path(a.journal)), a.vram_reserve_mb, progress)
-    return assemble(model, journal, root, commands, a.context, progress)
+    return assemble(model, journal, root, commands, a.context, progress, build_watchdog(a))
 
 
 def conclude(result):
@@ -356,12 +388,10 @@ def run_mission(a, journal):
         contract = Contract(a.request, sorted(set(a.mods) | ({"commands"} if commands else set())), a.mode, a.steps,
                             a.think, a.allow_write, a.allow_delete, a.only, a.protect, a.check, a.holdout, a.review,
                             a.rollback_on_failure, stage=stage.id if stage else None, sandbox=sandbox, apply=a.apply,
-                            max_seconds=a.max_minutes * 60, max_disk_mb=a.max_disk_mb, guidance=advice)
+                            max_seconds=a.max_minutes * 60, max_disk_mb=a.max_disk_mb, guidance=advice,
+                            coverage=a.coverage)
         orchestrator = build_orchestrator(a, journal, root, commands)
-        try:
-            result = orchestrator.start(contract)
-        finally:
-            release_model(orchestrator.runner.model)
+        result = watched(orchestrator, lambda: orchestrator.start(contract))
         result["placement"] = getattr(orchestrator.runner.model, "history", None)
         result["isolation"] = commands.isolation() if commands else None
         result["guidance"] = used
@@ -403,10 +433,7 @@ def resume_run(a, journal):
         # Created clean by this run: whatever a command added since never came from the workspace.
         commands.sandbox.checked.add(stage.tree)
     orchestrator = build_orchestrator(a, journal, root, commands)
-    try:
-        result = orchestrator.resume(a.run, vars(a), a.accept_changes)
-    finally:
-        release_model(orchestrator.runner.model)
+    result = watched(orchestrator, lambda: orchestrator.resume(a.run, vars(a), a.accept_changes))
     result["isolation"] = commands.isolation() if commands else None
     if stage:
         finish_stage(stage, result, contract["apply"], Contract(**contract),

@@ -7,21 +7,11 @@ import hashlib
 import re
 import sqlite3
 import time
+from .secrets_filter import contains_secret
 
 KINDS = ("preference", "project", "procedure", "experience", "error", "solution", "decision", "temporary", "note")
 TEMPORARY_DAYS = 7
 SCANNED = 5000
-# Used to refuse a note and to redact an export, so it errs towards matching. The keyword may sit inside a longer
-# name, but not run on into a lowercase word such as "tokenizer".
-SECRET = re.compile(
-    r"(?i)"
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:(?s:.*?)-----END [A-Z ]*PRIVATE KEY-----|(?s:.*))"
-    r"|(?<![A-Za-z0-9])[\w.-]{0,60}?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)s?"
-    r"(?-i:(?![a-z]))[\w.-]{0,60}\\?[\"']?[ \t]*[:=][ \t]*\\?[\"']?[^\s\"',;}]+"
-    r"|\bbearer[ \t]+[A-Za-z0-9._~+/-]{16,}=*"
-    r"|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}"
-    r"|xox[abprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"
-    r"|(?<=://)[^/\s:@]{1,100}:[^/\s@]{1,200}@")
 ADDED = {"kind": "TEXT NOT NULL DEFAULT 'note'", "scope": "TEXT NOT NULL DEFAULT ''", "expires": "REAL",
          "replaced_by": "TEXT"}
 
@@ -49,7 +39,7 @@ class Memory:
             raise ValueError("invalid note")
         if kind not in KINDS:
             raise ValueError("unknown kind; use one of: " + ", ".join(KINDS))
-        if SECRET.search(body):
+        if contains_secret(body):
             raise ValueError("this looks like a secret; memory does not store secrets")
         key = hashlib.sha256("\0".join((scope, kind, source, body)).encode()).hexdigest()
         expires = time.time() + TEMPORARY_DAYS * 86400 if kind == "temporary" else None

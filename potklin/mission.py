@@ -11,6 +11,7 @@ from .checkpoint import Checkpoints, keyer
 from .core import Executor, check_arguments
 from .metrics import Metrics
 from .ollama import ModelReplyError
+from .watchdog import ResourceSuspend
 from .working import WorkingMemory, as_data, ledger
 
 MAX_STEPS = 50
@@ -130,8 +131,9 @@ class Carry:
 
 class MissionRunner:
     def __init__(self, registry, journal, model, workspace=None, commands=None, on_event=None, context_budget=CONTEXT_BUDGET,
-                 metrics=None):
+                 metrics=None, watchdog=None):
         self.metrics = metrics or Metrics()
+        self.watchdog = watchdog
         self.registry, self.journal, self.model = registry, journal, model
         self.context_budget = context_budget
         self.workspace, self.commands = workspace, commands
@@ -236,6 +238,9 @@ class _Run:
                 if status_after:
                     status = status_after
                     break
+        except ResourceSuspend as e:
+            status, error = "suspended", short(str(e), 500)
+            journal.append(self.mission, "mission_suspended", {})
         except Exception as e:
             status, error = "failed", short(f"{type(e).__name__}: {e}", 500)
             journal.append(self.mission, "mission_error", {"type": type(e).__name__})
@@ -247,13 +252,15 @@ class _Run:
         held, untracked, tampered = [], None, []
         try:
             # The last successful finish already evaluated this exact state.
-            # Past a ceiling nothing more is run, verification included: it is reported as not done.
-            final = [] if status == "limit_exceeded" else \
+            # Past a ceiling, or short of memory, nothing more is run, verification included: reported as not done.
+            final = [] if status in {"limit_exceeded", "suspended"} else \
                 self.passing if status == "checks_passed" else self.evaluate(self.checks)
             if self.holdout and final and verdict.passed(final):
                 # Run once, after the model's last reply: nothing here can reach it.
                 held = self.evaluate(self.holdout)
             tampered = self.tampered()
+        except ResourceSuspend as e:
+            status, error, final, held = "suspended", short(str(e), 500), [], []
         except Exception as e:
             status, error = "failed", short(f"{type(e).__name__}: {e}", 500)
         changes, diff, rollback, checkpoint_failed, weakened = [], "", None, False, []
@@ -385,6 +392,9 @@ class _Run:
 
     def step(self, think):
         """One model reply. Returns (final status or None, answer or None)."""
+        if self.runner.watchdog is not None:
+            # Between two requests: free what can be freed, wait, or stop here with everything saved.
+            self.runner.watchdog.gate(getattr(self.runner.model, "release", None))
         self.replies += 1
         try:
             reply = self.ask(think)

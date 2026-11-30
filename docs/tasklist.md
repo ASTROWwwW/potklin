@@ -54,6 +54,9 @@ A scripted-model test proves what the runtime does, not that a real model does b
 | 12 | The campaign itself | blocked | the readiness check refuses: other applications hold video memory and load the processor |
 | 12 | At least 500 varied scenarios and the baselines A to E | todo | |
 | 3 | Proof integrity: changed tests, output and file caps, left-over processes, credential files, labelled containers | tested | a POSIX child that opens a new session escapes the host cleanup; total disk use of a mounted copy is not capped |
+| 2 | Requirement coverage (`--coverage`): code-extracted requirements, independent cases before execution, screening, closed-input property, hidden from the agent, lowers verdicts only | tested | scripted specifier only so far; whether the real model's cases catch real errors, or reject correct code, is not yet measured |
+| 8 | Memory watch for the whole mission: thresholds, drop reply, kill command, release, suspend and resume | tested | injected readings; Windows counters read live; not yet triggered on a real shortage |
+| 13 | Second pass of the fourth review | tested | 12 of 13 fixes held; it found 2 high (model ownership, secrets in code) and 4 medium and a quadratic expression, all reproduced and fixed. Those fixes and the coverage and watch code have had no independent pass |
 | 13 | Fourth independent review (all code written after the third) | tested | 4 high and 9 medium defects, no critical one; each reproduced in `tests/test_review_four.py` and fixed. The fixes themselves have had no further independent pass |
 | 13 | Prompt injection: capability tests and auto-running files | tested | an injected model can still write wrong content to any writable path |
 | 13 | Packaging, hardware diagnosis, licence choice (owner's decision) | todo | |

@@ -14,6 +14,7 @@ from pathlib import Path
 from .containment import contain
 from .isolation import host_report
 from .programs import candidates
+from .watchdog import ResourceSuspend
 
 NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,39}")
 SECRET = re.compile(r"TOKEN|SECRET|PASS|CREDENTIAL|KEY|COOKIE|AUTH|SESSION|(^|_)PAT($|_)", re.I)
@@ -50,6 +51,9 @@ class CommandSet:
         self.sandbox = sandbox
         # Ceilings of the mission in progress, when there is one.
         self.limits = None
+        # Returns a reason to kill a running command now, or None.
+        self.abort = None
+        self.tail = OUTPUT_TAIL
         if not 1 <= timeout <= 3600:
             raise ValueError("command timeout must be 1..3600 seconds")
         self.timeout = timeout
@@ -104,6 +108,12 @@ class CommandSet:
                     return False, True
                 if self.limits is not None and self.limits.breached_while_running():
                     return True, False
+                if self.abort is not None and self.abort():
+                    # A command cut for memory proves nothing either way: the mission suspends.
+                    raise ResourceSuspend("command stopped: " + self.abort_reason())
+
+    def abort_reason(self):
+        return (self.abort() if self.abort is not None else None) or "memory critical"
 
     def _stop(self, process, container):
         # Killing the client leaves the container running, so it goes first.
@@ -143,9 +153,9 @@ class CommandSet:
                 if release:
                     release()
             size = sink.seek(0, os.SEEK_END)
-            sink.seek(max(0, size - OUTPUT_TAIL))
+            sink.seek(max(0, size - self.tail))
             output = sink.read().decode("utf-8", errors="replace")
         if container and not timed_out and not flooded and process.returncode == 125 and "docker:" in output:
             raise RuntimeError("sandbox failed to start: " + output[-300:])
         return {"name": name, "exit_code": -1 if timed_out or flooded else process.returncode, "timed_out": timed_out,
-                "output_limit_hit": flooded, "output": output, "output_truncated": size > OUTPUT_TAIL}
+                "output_limit_hit": flooded, "output": output, "output_truncated": size > self.tail}
