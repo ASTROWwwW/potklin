@@ -113,6 +113,8 @@ potklin --workspace path/to/project forget <id>
 `--adaptive` fits the number of GPU layers and the context to the video memory free when the model loads, keeping
 `--vram-reserve-mb` (default 1024) aside, and reconfigures between requests when decode speed collapses. It uses the
 profiles measured by `scripts/placement_ab.py` (`--profiles`, default next to the journal) and estimates otherwise.
+It unloads only a model it loaded, and releases it when the mission ends. If another program already holds the model,
+it does not count that memory as free.
 `potklin doctor` shows whether the machine is idle enough to benchmark. See
 [the diagnosis that motivated it](inference-diagnosis.md). It is off by default until measured on more conditions.
 

@@ -40,7 +40,7 @@ A scripted-model test proves what the runtime does, not that a real model does b
 | 8 | Per-call telemetry: engine durations, tokens, rates, context size, RAM and VRAM, tool and check time, planning and review cost, by attempt | tested | memory is sampled after each call, not at its peak. See the real-model observations |
 | 8 | Streamed replies with a timeout that says how far the reply got | tested | scripted streams; see real-model observations |
 | 8 | Why decode fell to 4 t/s | model | the engine's automatic placement overfills video memory held by other applications; 4.8 against 33.4 t/s, interleaved, two rounds. [Diagnosis](inference-diagnosis.md) |
-| 8 | Adaptive resource manager (`--adaptive`) | model | one real mission: chose the measured `num_gpu=20`, 150 s against a 681 s timeout. Collapse, timeout and crash reactions tested on a simulated engine only. Idle-machine behaviour unmeasured |
+| 8 | Adaptive resource manager (`--adaptive`) | model | two real missions chose the measured `num_gpu=20` (150 s and 171 s, against a 681 s timeout). After the fourth review, a real-engine check: one load, 32.8 and 33.9 t/s, released only its own model. It never unloads another client's model and releases its own after a mission. Collapse, timeout and crash reactions tested on a simulated engine only. Idle-machine behaviour unmeasured |
 | 8 | Engine crash on load (`CUDA error: shared object initialization failed`) | todo | seen twice, not reproduced, cause unknown |
 | 8 | Light graphics on the Intel GPU | blocked | needs the owner's authorisation to change graphics settings |
 | 8 | Backend interface, llama.cpp comparison, speculation, Intel accelerators for auxiliary work | todo | |
@@ -54,6 +54,7 @@ A scripted-model test proves what the runtime does, not that a real model does b
 | 12 | The campaign itself | blocked | the readiness check refuses: other applications hold video memory and load the processor |
 | 12 | At least 500 varied scenarios and the baselines A to E | todo | |
 | 3 | Proof integrity: changed tests, output and file caps, left-over processes, credential files, labelled containers | tested | a POSIX child that opens a new session escapes the host cleanup; total disk use of a mounted copy is not capped |
+| 13 | Fourth independent review (all code written after the third) | tested | 4 high and 9 medium defects, no critical one; each reproduced in `tests/test_review_four.py` and fixed. The fixes themselves have had no further independent pass |
 | 13 | Prompt injection: capability tests and auto-running files | tested | an injected model can still write wrong content to any writable path |
 | 13 | Packaging, hardware diagnosis, licence choice (owner's decision) | todo | |
 
