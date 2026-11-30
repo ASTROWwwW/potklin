@@ -14,6 +14,7 @@ from itertools import islice
 from . import checks as acceptance
 from . import tree, verdict
 from .checkpoint import Checkpoints
+from .index import ProjectIndex
 from .limits import Limits
 from .mission import TEST_ARTIFACTS, Carry
 from .planner import PlanError, make_plan
@@ -30,6 +31,7 @@ TASK_STEPS = 10
 VERIFY_RESERVE = 6
 MAX_DEPTH = 1
 LISTING_LIMIT = 150
+MAP_LIMIT = 4000
 REPORT_LIMIT = 600
 
 
@@ -401,7 +403,9 @@ class Orchestrator:
             visible.append(relative)
             if len(visible) >= LISTING_LIMIT:
                 break
-        return "\n".join(visible)
+        mapped = ProjectIndex(self.runner.workspace, self.runner.journal.db).overview(limit=MAP_LIMIT)
+        listed = {line.split(":")[0] for line in mapped["text"].splitlines()}
+        return "\n".join(filter(None, [mapped["text"], *(name for name in visible if name not in listed)]))
 
     def new_tasks(self, steps, depth=0, prefix=""):
         return [{"id": prefix + s["id"], "goal": s["goal"], "depends": [prefix + d for d in s["depends"]],

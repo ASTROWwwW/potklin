@@ -34,13 +34,18 @@ A scripted-model test proves what the runtime does, not that a real model does b
 | 3 | Mission ceilings: wall-clock time and workspace growth, across resumes | tested | disk is sampled every 2 s, so overshoot is possible; space outside the workspace is not counted |
 | 6 | Repair and failure signatures | tested | scripted model only |
 | 7 | Runtime-kept record of omitted steps | tested | |
-| 7 | Structured working memory, incremental project index, context-size study | todo | |
+| 7 | Structured working memory | tested | history unchanged between compactions; superseded reads leave first; observed facts kept apart from model notes. On a scripted 45-step mission, prompt characters a prefix cache cannot reuse fall 82-83% against 1.0.0rc2 (`scripts/context_probe.py`); a proxy, not latency. Effect on success unmeasured |
+| 7 | Incremental project index: `coding.overview`, `find_symbol`, `references`; map given to the planner | tested | on the Python standard library (1155 files, 15.6 MB): 14.3 s cold, 1.1 s unchanged, 935-character symbol answer. Python is parsed, other languages are matched by line. Each tool call runs twice for its reread check. Use by a real model unmeasured |
+| 7 | Context-size study on the real model, semantic retrieval | todo | |
+| 8 | Per-call telemetry: engine durations, tokens, rates, context size, RAM and VRAM, tool and check time, planning and review cost, by attempt | tested | memory is sampled after each call, not at its peak. See the real-model observations |
+| 8 | Streamed replies with a timeout that says how far the reply got | tested | scripted streams; see real-model observations |
 | 8 | Backend interface, llama.cpp comparison, placement, speculation, Intel accelerators | blocked | needs an idle machine: the one real run happened with the desktop in use and is not a measurement |
 | 9 | Skills in missions | todo | |
 | 9 | Persistent memory in missions | todo | `memory` and `semantic` stay explicit commands |
 | 10 | Teacher and student learning, later training | todo | waits for verified trajectories and a baseline |
 | 11 | Browser, desktop, documents and GitHub as mission tools; conversation continuity | todo | |
-| 12 | 40-run comparison of 1.0.0rc2, `standard` and `auto` on one Ollama session | blocked | same reason as 8; `scripts/agent_eval.py` to be given `--mode` |
+| 12 | Paired comparison harness: 1.0.0rc2, `standard`, `auto`, `deep` | tested | `scripts/compare_engines.py`, scripted rows only |
+| 12 | The campaign itself | blocked | the readiness check refuses: other applications hold video memory and load the processor |
 | 12 | At least 500 varied scenarios and the baselines A to E | todo | |
 | 3 | Proof integrity: changed tests, output and file caps, left-over processes, credential files, labelled containers | tested | a POSIX child that opens a new session escapes the host cleanup; total disk use of a mounted copy is not capped |
 | 13 | Prompt injection: capability tests and auto-running files | tested | an injected model can still write wrong content to any writable path |

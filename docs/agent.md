@@ -88,6 +88,14 @@ Allowed keys: `mods`, `only`, `protect`, `check`, `holdout`, `commands`, `steps`
 `--allow-exec` exist only on the command line. Lists given on the command line are added to the profile's; a single value
 on the command line wins. Declare commands either in the profile or with `--commands`, not both.
 
+## Large projects
+
+With the `coding` mod the model has `coding.overview` (a bounded map of a folder with main definitions),
+`coding.find_symbol` and `coding.references`. The index is built on first use, kept in the journal database, and only
+files whose content changed are parsed again. It skips secrets, dependency and build folders, and files over 512 KiB.
+Python is parsed; JavaScript, TypeScript, Lua, Go, Rust, Java, C#, Kotlin and C/C++ definitions are matched line by
+line, so some are missed. References are textual.
+
 ## Planning, repair and resume
 
 In `auto`, a task that succeeds directly costs no extra model call. After a failed attempt the model is asked for a
