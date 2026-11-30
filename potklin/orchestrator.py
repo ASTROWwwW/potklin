@@ -57,6 +57,8 @@ class Contract:
     apply: str = "verified"
     max_seconds: int = 3600
     max_disk_mb: int = 2048
+    # Skills and memory notes chosen before the run. Advice only: it is shown to the model and grants nothing.
+    guidance: str = ""
 
 
 class RunStore:
@@ -308,6 +310,7 @@ class Orchestrator:
         reserved = {acceptance.parse(c) for c in contract["holdout"]}
         shown = {acceptance.parse(c).target for c in contract["checks"]}
         hidden = frozenset(c.target for c in reserved if c.kind == "command" and c.target not in shown)
+        notes = "\n\n".join(filter(None, [contract.get("guidance", ""), notes]))
         carry = Carry(state["id"], state["baseline"] if final else [], state["guarded"], state["writes"],
                       tuple(state["integrity"]), notes, self.limits, hidden)
         result = self.runner.run(request, set(contract["mods"]), steps, think or contract["think"], may_write,

@@ -14,7 +14,9 @@ from dataclasses import asdict
 from pathlib import Path
 from . import __version__, profile, resources
 from . import checks as acceptance
-from .app import assemble
+from . import memory as notebook
+from . import skills
+from .app import assemble, guidance, project_scope
 from .checkpoint import Checkpoints
 from .core import Executor, Journal
 from .execution import CommandSet
@@ -66,6 +68,11 @@ def parser():
     mission.add_argument("--holdout", action="append", default=[], help="check the model never sees, run once at the end")
     mission.add_argument("--protect", action="append", default=[], help="path or glob the mission must not change")
     mission.add_argument("--rollback-on-failure", action="store_true")
+    mission.add_argument("--skills", action="store_true",
+                         help="add the procedures whose triggers the request names; their effect is not yet measured")
+    mission.add_argument("--skills-dir", action="append", default=[], help="your own skills folder, outside the workspace")
+    mission.add_argument("--memory", action="store_true",
+                         help="show notes remembered for this project, and record a verified run")
     mission.add_argument("--max-minutes", type=int, help="wall-clock ceiling of the whole mission; default: 60")
     mission.add_argument("--max-disk-mb", type=int, help="how much the workspace may grow; default: 2048")
     mission.add_argument("--isolate", action="store_true",
@@ -88,6 +95,17 @@ def parser():
     resume.add_argument("--accept-changes", action="store_true",
                         help="continue although the workspace changed or a command was interrupted")
     sub.add_parser("runs", help="list recent runs")
+    listing = sub.add_parser("skills", help="list the skills a mission can load")
+    listing.add_argument("--skills-dir", action="append", default=[])
+    remember = sub.add_parser("remember", help="store a note for missions run with --memory")
+    remember.add_argument("text")
+    remember.add_argument("--kind", choices=list(notebook.KINDS), default="project")
+    remember.add_argument("--global", dest="everywhere", action="store_true", help="not tied to this workspace")
+    remember.add_argument("--replaces", help="id of the outdated note this one corrects")
+    memories = sub.add_parser("memories", help="show the notes of this project and the global ones")
+    memories.add_argument("query", nargs="?")
+    forget = sub.add_parser("forget", help="delete a note")
+    forget.add_argument("note")
     for name, text in (("apply", "bring the changes of an isolated mission back"),
                        ("discard", "delete an isolated copy and its backups"),
                        ("undo", "restore what the workspace held before an apply"),
@@ -182,6 +200,8 @@ def mission_scope(a):
     a.rollback_on_failure = a.rollback_on_failure or scope.get("rollback_on_failure", False)
     a.review = a.review if a.review is not None else scope.get("review", True)
     a.isolate = a.isolate or scope.get("isolate", False)
+    a.skills = a.skills or scope.get("skills", False)
+    a.memory = a.memory or scope.get("memory", False)
     a.sandbox = a.sandbox or scope.get("sandbox")
     # A sandbox only ever mounts a clean copy: no mask can hide a secret under every spelling.
     a.isolate = a.isolate or bool(a.sandbox)
@@ -257,6 +277,18 @@ def check_context(a):
         raise ValueError("--context must be within 8192..262144")
 
 
+def memory_command(a, journal):
+    store, scope = notebook.Memory(journal.db), project_scope(a.workspace)
+    if a.command == "remember":
+        show({"id": store.add("user", a.text, a.kind, "" if a.everywhere else scope, a.replaces)})
+    elif a.command == "memories":
+        show(store.search(a.query, 20, scope) if a.query else store.live(scope)[:50])
+    else:
+        store.delete(a.note)
+        show({"forgotten": a.note})
+    return 0
+
+
 def build_orchestrator(a, journal, root, commands):
     if not 30 <= a.model_timeout <= 3600:
         raise ValueError("--model-timeout must be within 30..3600 seconds")
@@ -288,14 +320,21 @@ def run_mission(a, journal):
         if a.sandbox:
             sandbox = {"image": a.sandbox, "image_id": a.sandbox_pin, "memory": a.sandbox_memory,
                        "cpus": a.sandbox_cpus, "readonly": a.sandbox_readonly}
+        folders = a.skills_dir if a.skills or a.skills_dir else None
+        advice, used = guidance(journal, a.workspace, a.request, a.mods, folders, a.memory)
         contract = Contract(a.request, sorted(set(a.mods) | ({"commands"} if commands else set())), a.mode, a.steps,
                             a.think, a.allow_write, a.allow_delete, a.only, a.protect, a.check, a.holdout, a.review,
                             a.rollback_on_failure, stage=stage.id if stage else None, sandbox=sandbox, apply=a.apply,
-                            max_seconds=a.max_minutes * 60, max_disk_mb=a.max_disk_mb)
+                            max_seconds=a.max_minutes * 60, max_disk_mb=a.max_disk_mb, guidance=advice)
         result = build_orchestrator(a, journal, root, commands).start(contract)
         result["isolation"] = commands.isolation() if commands else None
+        result["guidance"] = used
         if stage:
             finish_stage(stage, result, a.apply, contract, lambda place: load_commands(a, declared, place))
+        if a.memory and result["verified"]:
+            # Only what the runtime observed about a proven run; nothing the model said.
+            notebook.Memory(journal.db).add("runtime:run " + result["run"], notebook.experience(result, a.request),
+                                            "experience", project_scope(a.workspace))
     except BaseException:
         if stage and stage.folder.exists():
             print(f"[stage] kept: {stage.id}", file=sys.stderr)
@@ -350,6 +389,10 @@ def dispatch(a):
     if a.command == "plan":
         show(Ollama(a.model).propose(a.request, build_registry(a.workspace).select(a.mods)))
         return 0
+    if a.command == "skills":
+        show([{"name": s.name, "version": s.version, "status": s.status, "description": s.description,
+               "triggers": s.triggers} for s in skills.discover(a.skills_dir, a.workspace)])
+        return 0
     if a.command in {"apply", "discard", "undo", "recover"}:
         return stage_command(a)
     journal = Journal(journal_path(a.journal))
@@ -361,6 +404,8 @@ def dispatch(a):
         if a.command == "runs":
             show(RunStore(journal.db).list())
             return 0
+        if a.command in {"remember", "memories", "forget"}:
+            return memory_command(a, journal)
         if a.command == "rollback":
             result = Checkpoints(journal.db).rollback(a.mission, a.force)
             journal.append(a.mission, "rollback", result)

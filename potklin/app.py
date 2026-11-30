@@ -1,5 +1,8 @@
 """How a mission is assembled. The command line and the window both go through here."""
-from . import resources
+import os
+from pathlib import Path
+from . import memory as notebook
+from . import resources, skills
 from .core import Journal
 from .metrics import Metrics
 from .mission import MissionRunner
@@ -19,6 +22,25 @@ def assemble(model, journal, root, commands=None, context=24576, on_event=None):
     runner = MissionRunner(build_registry(root, commands), journal, model, Workspace(root), commands, on_event,
                            history_budget(context), Metrics(resources.sample))
     return Orchestrator(runner, RunStore(journal.db))
+
+
+def project_scope(workspace):
+    return os.path.normcase(str(Path(workspace).resolve()))
+
+
+def guidance(journal, workspace, request, mods, skill_folders=None, recall=False):
+    """Advice added to a mission, and the record of what was added. `skill_folders` None leaves skills off."""
+    parts, used = [], {"skills": [], "memory": []}
+    if skill_folders is not None:
+        tools = build_registry(workspace).select(set(mods))
+        chosen = skills.select(skills.discover(skill_folders, workspace), request, tools)
+        parts.append(skills.render(chosen))
+        used["skills"] = [{"name": s.name, "version": s.version} for s in chosen]
+    if recall:
+        notes = notebook.Memory(journal.db).recall(request, project_scope(workspace))
+        parts.append(notebook.render(notes))
+        used["memory"] = [n["id"] for n in notes]
+    return "\n\n".join(filter(None, parts)), used
 
 
 def read_only_mission(workspace, model_name, journal_file, request, model_type=Ollama):

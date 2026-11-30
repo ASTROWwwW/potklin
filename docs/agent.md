@@ -88,6 +88,26 @@ Allowed keys: `mods`, `only`, `protect`, `check`, `holdout`, `commands`, `steps`
 `--allow-exec` exist only on the command line. Lists given on the command line are added to the profile's; a single value
 on the command line wins. Declare commands either in the profile or with `--commands`, not both.
 
+## Skills and memory
+
+Both are off unless asked for, and neither grants any permission.
+
+`--skills` adds at most two procedures whose trigger words the request contains, among those whose tools the mission
+has. `potklin skills` lists them. Add your own with `--skills-dir`, a folder of `name/SKILL.md` files kept outside the
+workspace: a skill there replaces a built-in one of the same name, and `status: disabled` or `candidate` keeps it from
+being loaded. Whether the built-in skills help a real model has not been measured.
+
+`--memory` shows the model dated notes for this project: your preferences, then the notes matching the request. After a
+`verified` run it records what the runtime observed (request, files changed, checks passed). Nothing the model says is
+ever stored.
+
+```sh
+potklin --workspace path/to/project remember "Tests run with unittest, not pytest" --kind project
+potklin --workspace path/to/project memories
+potklin --workspace path/to/project remember "Tests now run with pytest" --replaces <id>
+potklin --workspace path/to/project forget <id>
+```
+
 ## Large projects
 
 With the `coding` mod the model has `coding.overview` (a bounded map of a folder with main definitions),

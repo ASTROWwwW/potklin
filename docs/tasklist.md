@@ -40,8 +40,8 @@ A scripted-model test proves what the runtime does, not that a real model does b
 | 8 | Per-call telemetry: engine durations, tokens, rates, context size, RAM and VRAM, tool and check time, planning and review cost, by attempt | tested | memory is sampled after each call, not at its peak. See the real-model observations |
 | 8 | Streamed replies with a timeout that says how far the reply got | tested | scripted streams; see real-model observations |
 | 8 | Backend interface, llama.cpp comparison, placement, speculation, Intel accelerators | blocked | needs an idle machine: the one real run happened with the desktop in use and is not a measurement |
-| 9 | Skills in missions | todo | |
-| 9 | Persistent memory in missions | todo | `memory` and `semantic` stay explicit commands |
+| 9 | Skills: metadata first, deterministic selection, opt-in `--skills`, user folders, candidate and disabled states | tested | 4 built-in packs. Their authors know the evaluation tasks: only unseen tasks can show a gain. No effect measured |
+| 9 | Memory: kind, project scope, source, date, correction, expiry; opt-in `--memory`; `remember`, `memories`, `forget` | tested | only user notes and runtime records of verified runs are written; lexical retrieval; no effect measured |
 | 10 | Teacher and student learning, later training | todo | waits for verified trajectories and a baseline |
 | 11 | Browser, desktop, documents and GitHub as mission tools; conversation continuity | todo | |
 | 12 | Paired comparison harness: 1.0.0rc2, `standard`, `auto`, `deep` | tested | `scripts/compare_engines.py`, scripted rows only |
