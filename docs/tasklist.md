@@ -49,12 +49,13 @@ A scripted-model test proves what the runtime does, not that a real model does b
 | 10 | Teacher and student without changing weights: consented redacted export, candidate skill, evidence-gated promotion | tested | no teacher consulted, no promotion run; sending to a teacher stays a manual act of the user |
 | 10 | Training (SFT, LoRA, distillation) | todo | waits for verified trajectories and a baseline |
 | 4 | Run record: decisions, per-attempt checks, errors, changed files, budgets (`potklin show`) | tested | |
-| 11 | Browser, desktop, documents and GitHub as mission tools; conversation continuity | todo | |
-| 12 | Paired comparison harness: 1.0.0rc2, `standard`, `auto`, `deep` | tested | `scripts/compare_engines.py`, scripted rows only |
+| 11 | Browser, desktop, documents, Git and GitHub actions as mission tools; conversation continuity | todo | read-only `coding.git` and `documents.html` are mission tools today |
+| 12 | Paired comparison harness: 1.0.0rc2, `standard`, `auto`, `deep`, each with or without skills, coverage or memory; false proofs, tokens, time to a correct verified result | tested | `scripts/compare_engines.py`, scripted rows only. The memory variant needs notes written independently of the tasks, which do not exist yet |
 | 12 | The campaign itself | blocked | the readiness check refuses: other applications hold video memory and load the processor |
 | 12 | At least 500 varied scenarios and the baselines A to E | todo | |
 | 3 | Proof integrity: changed tests, output and file caps, left-over processes, credential files, labelled containers | tested | a POSIX child that opens a new session escapes the host cleanup; total disk use of a mounted copy is not capped |
-| 2 | Requirement coverage (`--coverage`): code-extracted requirements, independent cases before execution, screening, closed-input property, hidden from the agent, lowers verdicts only | tested | scripted specifier only so far; whether the real model's cases catch real errors, or reject correct code, is not yet measured |
+| 2 | Requirement coverage (`--coverage`): code-extracted requirements, independent cases before execution, screening, closed-input property, hidden from the agent, lowers verdicts only | model | real model, six unseen tasks: 0 of 5 references rejected, 4 of 5 broken versions detected, 2 of 6 fully covered, one with no usable case. First version rejected 6 of 7 references. Effect in agent missions unmeasured; methods not handled. [Measurements](coverage-evaluation.md) |
+| 8 | Bench scripts under the memory watch | todo | a bench was stopped by the host on a memory shortage |
 | 8 | Memory watch for the whole mission: thresholds, drop reply, kill command, release, suspend and resume | tested | injected readings; Windows counters read live; not yet triggered on a real shortage |
 | 13 | Second pass of the fourth review | tested | 12 of 13 fixes held; it found 2 high (model ownership, secrets in code) and 4 medium and a quadratic expression, all reproduced and fixed. Those fixes and the coverage and watch code have had no independent pass |
 | 13 | Fourth independent review (all code written after the third) | tested | 4 high and 9 medium defects, no critical one; each reproduced in `tests/test_review_four.py` and fixed. The fixes themselves have had no further independent pass |
