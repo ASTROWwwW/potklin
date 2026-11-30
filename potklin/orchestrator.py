@@ -88,13 +88,16 @@ def signature(result):
     failed = [r["check"] + "\n" + r["detail"] for r in result["checks"] if not r["passed"]]
     if not failed:
         errors = [o["error"] + str(o.get("tool")) for o in result["observations"] if "error" in o]
-        failed = [result["status"], *errors[-2:], result["diff"]]
+        rejected = str(result.get("answer")) if result.get("verdict", {}).get("external") == "failed" else ""
+        failed = [result["status"], *errors[-2:], result["diff"], rejected]
     text = re.sub(r"0x[0-9a-fA-F]+|\d+\.\d+ ?s\b", "#", "\n".join(failed))
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
 
 def failure_report(result):
     lines = [f"previous attempt ended: {result['status']}"]
+    if result.get("verdict", {}).get("external") == "failed":
+        lines.append("an independent verifier rejected the result")
     lines += [f"{r['check']} failed: {r['detail'][-1200:]}" for r in result["checks"] if not r["passed"]]
     if result["changes"]:
         lines.append("files already changed: " + ", ".join(result["changes"][:20]))
@@ -102,7 +105,10 @@ def failure_report(result):
 
 
 class Orchestrator:
-    def __init__(self, runner, store, planner=None, on_event=None):
+    def __init__(self, runner, store, planner=None, on_event=None, verifier=None):
+        """`verifier` is an objective test written by the developer. It receives the verifying result, whose
+        `history` holds the answer and observations of every attempt of this process, and returns true or false."""
+        self.verifier, self.history = verifier, []
         self.runner, self.store = runner, store
         self.planner = planner or runner.model
         self.on_event = on_event or runner.on_event
@@ -128,7 +134,8 @@ class Orchestrator:
                  "phase": "plan" if mode["plan"] == "first" else "direct", "budget": budget, "steps_used": 0,
                  "guarded": acceptance.fingerprint(root, contract.protect) if contract.protect else {},
                  "baseline": None, "integrity": [], "writes": 0, "tasks": [], "attempts": [], "signatures": [],
-                 "repairs": 0, "failure": "", "inflight": None, "fingerprint": None, "outcome": None}
+                 "repairs": 0, "failure": "", "inflight": None, "fingerprint": None, "outcome": None,
+                 "external": self.verifier is not None}
         started = self.snapshot()
         if started is None and self.runner.commands is not None and checks:
             state["integrity"].append("command effects are not tracked: the workspace is too large or unreadable")
@@ -153,6 +160,8 @@ class Orchestrator:
         missing = [name for name, required in needed.items() if required and not grants.get(name)]
         if missing:
             raise PermissionError("grant again to resume: " + ", ".join("--" + m.replace("_", "-") for m in missing))
+        if state.get("external") and self.verifier is None:
+            raise PermissionError("this run was judged by an external verifier; resume it with the same one")
         if commands_digest(self.runner.commands) != contract["commands"]:
             raise PermissionError("the declared commands differ from the ones this run started with")
         known = len(state["integrity"])
@@ -258,6 +267,7 @@ class Orchestrator:
                                  contract["checks"] if final else (), contract["protect"], False,
                                  contract["allow_delete"] and may_write, contract["only"] if may_write else (),
                                  contract["holdout"] if final else (), contract["review"] and final, carry=carry)
+        self.history.append({"task": label, "answer": result["answer"], "observations": result["observations"]})
         state["steps_used"] += result["replies"]
         state["writes"] = result["writes"]
         state["integrity"] = result["verdict"]["integrity"]
@@ -287,6 +297,8 @@ class Orchestrator:
 
     def judge(self, state, mode, result, after):
         """After a verifying attempt: stop, ask for a plan, or repair."""
+        if self.verifier is not None and result["status"] in verdict.KEEPS_CHANGES:
+            self.consult(result)
         self.last = result
         if result["status"] == "failed":
             # The model or a tool went down: nothing was decided, so the same phase can run again.
@@ -304,6 +316,17 @@ class Orchestrator:
                 state["stop_reason"] = "the same failure twice"
             return
         state["phase"] = after
+
+    def consult(self, result):
+        """An external verifier can refuse any success, and can prove one that no check covered."""
+        passed = bool(self.verifier({**result, "history": self.history}))
+        result["verdict"]["external"] = "passed" if passed else "failed"
+        status = result["status"]
+        if not passed:
+            status = "verification_failed"
+        elif status == "model_finished_unverified":
+            status = "partially_verified" if result["verdict"]["integrity"] else "verified"
+        result.update(status=status, outcome=verdict.OUTCOMES.get(status, "failed"), verified=status == "verified")
 
     def listing(self):
         if self.runner.workspace is None:

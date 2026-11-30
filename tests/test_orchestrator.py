@@ -164,6 +164,48 @@ class Orchestration(unittest.TestCase):
         self.assertEqual(result["status"], "verification_failed")
 
 
+class ExternalVerifier(unittest.TestCase):
+    """What the former hierarchical and adaptive helpers offered: judge unchecked work with developer code."""
+    setUp = base.Agent.setUp
+    tearDown = base.Agent.tearDown
+    contract = Orchestration.contract
+
+    def run_judged(self, model, verifier, **options):
+        runner = MissionRunner(build_registry(self.root), self.journal, model, Workspace(self.root))
+        orchestrator = Orchestrator(runner, RunStore(self.journal.db), verifier=verifier)
+        return orchestrator.start(Contract(request="report both references", mods=["filesystem"], **options))
+
+    def test_it_proves_a_read_only_answer_no_check_could(self):
+        result = self.run_judged(Script("A1 and B2"), lambda r: "A1" in r["answer"], mode="auto")
+        self.assertEqual((result["status"], result["verified"], result["verdict"]["external"]),
+                         ("verified", True, "passed"))
+
+    def test_a_rejection_escalates_to_a_plan_and_sees_every_step(self):
+        model = Script("no idea", plan("find the first", "find the second"), "A1", "B2", "A1 and B2")
+        seen = []
+
+        def verifier(result):
+            seen.append([h["answer"] for h in result["history"]])
+            return "A1" in result["answer"] and "B2" in result["answer"]
+
+        result = self.run_judged(model, verifier, mode="auto")
+        self.assertEqual(result["status"], "verified", result)
+        self.assertEqual(seen[-1], ["no idea", "A1", "B2", "A1 and B2"])
+
+    def test_escalation_stops_when_the_answer_never_changes(self):
+        model = Script("same", {"tasks": [{"id": "a", "goal": "x"}]}, "same")
+        result = self.run_judged(model, lambda r: False, mode="auto")
+        self.assertEqual((result["status"], result["verified"], result["stop_reason"]),
+                         ("verification_failed", False, "the same failure twice"))
+
+    def test_a_rejection_overrides_passing_checks(self):
+        runner = MissionRunner(build_registry(self.root, self.commands), self.journal, Script(READ, fix(), DONE),
+                               Workspace(self.root), self.commands)
+        orchestrator = Orchestrator(runner, RunStore(self.journal.db), verifier=lambda r: False)
+        result = orchestrator.start(self.contract(mode="standard"))
+        self.assertEqual((result["status"], result["verified"]), ("verification_failed", False))
+
+
 class Interrupted(Script):
     """Raises KeyboardInterrupt when it reaches the marker."""
     def chat(self, messages, tools=None, **kw):

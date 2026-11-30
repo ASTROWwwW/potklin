@@ -26,8 +26,8 @@ potklin --workspace path/to/project mission "Fix the failing test" \
 
 A [profile](docs/agent.md#profiles) kept outside the project shortens that command.
 
-**Read [Using the agent](docs/agent.md) before you grant write or exec permissions.** Commands are not sandboxed, text
-inside your files can steer the model, and a passing check is not proof of a correct change: see the
+**Read [Using the agent](docs/agent.md) before you grant write or exec permissions.** Commands run unsandboxed unless
+you pass `--sandbox`, text inside your files can steer the model, and a passing check is not proof of a correct change: see the
 [measured results](docs/agent-eval.md). On the harder task sets, the 35B model did clearly better than the 9B.
 
 ## What you get
@@ -35,6 +35,9 @@ inside your files can steer the model, and a passing check is not proof of a cor
 - Tools to read, search, edit, create, move and (with its own flag) delete files, plus git status and diff.
 - Commands you declare, which the model can start by name only.
 - Acceptance checks, holdout checks the model never sees, read-only and write-only path lists.
+- A verdict that keeps execution, checks, holdout, review and integrity apart; a partial proof is reported as partial.
+- Optional Docker sandbox for commands, and isolated missions whose verified result can be applied and undone.
+- Optional planning and repair after a failure (`--mode auto`), and resumable runs. Not yet measured on a real model.
 - A diff of every mission and a rollback of its file writes.
 - A SQLite journal of tool calls and outcomes.
 
@@ -60,6 +63,7 @@ Mods are authored by developers, never generated or installed by the model.
 ## Documentation
 
 - [Using the agent](docs/agent.md)
+- [Task list: what is done, tested and still open](docs/tasklist.md)
 - [Agent evaluation results](docs/agent-eval.md)
 - [Architecture](docs/architecture.md)
 - [Model and inference research](docs/inference.md)

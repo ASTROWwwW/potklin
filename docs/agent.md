@@ -42,8 +42,11 @@ potklin --workspace path/to/project mission "Fix the failing test" \
 | `--command-timeout S` | per command, default 120 seconds; the whole process tree is killed |
 | `--check SPEC` | acceptance criterion (repeatable) |
 | `--holdout SPEC` | criterion the model never sees, run once at the end; needs at least one `--check` (repeatable) |
-| `--rollback-on-failure` | undo the file writes on any outcome other than `verified`, `checks_passed_non_discriminating` or `model_finished_unverified`, including Ctrl+C |
-| `--steps N` | model replies allowed, 1 to 50, default 20 |
+| `--rollback-on-failure` | undo the file writes on any outcome other than `verified`, `partially_verified`, `checks_passed_non_discriminating` or `model_finished_unverified`, including Ctrl+C |
+| `--mode MODE` | `standard` (default): one attempt. `auto`: one attempt, then a plan and repairs only if it fails. `deep`: plan first, with thinking. `fast`: one short attempt |
+| `--steps N` | model replies for the whole run. Default: 20 (`standard`), 8 (`fast`), 50 (`auto`, `deep`) |
+| `--isolate` | work on a copy of the workspace; see [Isolated missions](#isolated-missions) |
+| `--sandbox IMAGE` | run the declared commands in this local Docker image; implies `--isolate` |
 | `--no-review` | skip the review pass. By default, once the checks pass after a write, the model is asked one time to recheck every stated requirement; missions take about twice as long. See the measured effect in [agent-eval.md](agent-eval.md) |
 | `--profile FILE` | read the mission scope from a file kept outside the workspace |
 | `--think` | let the model reason before each reply; slower |
@@ -79,9 +82,69 @@ potklin --workspace path/to/project mission "Fix the failing test" --profile ~/p
 ```
 
 Allowed keys: `mods`, `only`, `protect`, `check`, `holdout`, `commands`, `steps`, `command_timeout`,
-`rollback_on_failure`, `review`. A profile cannot grant a permission: `--allow-write`, `--allow-delete` and
+`rollback_on_failure`, `review`, `mode`, `isolate`, `sandbox`. A profile cannot grant a permission: `--allow-write`, `--allow-delete` and
 `--allow-exec` exist only on the command line. Lists given on the command line are added to the profile's; a single value
 on the command line wins. Declare commands either in the profile or with `--commands`, not both.
+
+## Planning, repair and resume
+
+In `auto`, a task that succeeds directly costs no extra model call. After a failed attempt the model is asked for a
+plan of at most six steps. A plan is accepted only if it is acyclic and has no repeated goal, and it orders work
+without granting anything: a step can only have fewer permissions than the mission. A step the model cannot finish is
+split once. All steps share one diff, one rollback, one baseline and one fingerprint of the protected files. What a
+step reports is passed on as the model's claim, not as a fact. The run stops when the same failure appears twice, when
+the budget is spent, or after two repairs. A failed holdout is never retried, because retrying would leak it.
+
+These modes are covered by scripted tests. Their effect on success rate with a real model has not been measured.
+
+```sh
+potklin runs
+potklin --workspace path/to/project resume <run> --allow-write --commands ~/commands.json --allow-exec
+```
+
+An interrupted run keeps its plan, finished steps and budget in the journal. Resuming asks for the same permissions
+again and the same command file. The unfinished step's file writes are undone first. Resume then refuses if a command
+may have run during that step, or if the workspace differs from the saved state, and lists the files. With
+`--accept-changes` it continues, but if files differ the run can no longer end `verified`, protected files keep their
+original fingerprint, and rollback stops at the accepted version.
+
+## Isolated missions
+
+With `--isolate` the mission works on a copy. Secrets (`.env`) are not copied. A `verified` result is brought back
+only after its checks and holdout pass again on a fresh copy of your workspace holding just the changed files, so
+evidence that depends on something left in the mission's copy is rejected. Bringing back is all or nothing, is blocked
+by any file you edited meanwhile, and keeps backups. Anything not `verified` stays aside for you to inspect.
+`--apply never` always keeps it aside.
+
+```sh
+potklin apply <stage>      # bring back a result you inspected
+potklin undo <stage>       # restore what the workspace held before
+potklin recover <stage>    # finish going back after a crash during apply or undo
+potklin discard <stage>    # delete the copy and its backups
+```
+
+A staged copy separates file changes. It does not stop a command from writing elsewhere on your machine: only
+`--sandbox` does. Changes under `.git`, `node_modules`, `venv`, `.venv` and cache folders are never brought back.
+The copy is limited to 100 000 files and 2 GiB.
+
+## Sandbox
+
+```sh
+docker pull python:3.12-slim
+potklin --workspace path/to/project mission "Fix the failing test" --allow-write \
+  --commands ~/commands.json --allow-exec --sandbox python:3.12-slim --check command:test --protect tests
+```
+
+Potklin's containers are named `potklin-*`, labelled `io.potklin.sandbox=1`, join no network, create no volume and are
+removed after each command. Potklin never starts Docker itself: starting Docker Desktop also restarts any container
+whose restart policy asks for it.
+
+Commands run with no network, no Linux capabilities, a read-only system, limits on memory, CPU and processes, and
+only the staged copy mounted, without `.env` or `.git`. The image is never pulled for you, and if Docker or the image
+is missing the mission refuses to start: it never falls back to your machine. Program names are resolved inside the
+image, so write `python`, not a host path. Tools that need the repository history will not work in the sandbox.
+`--sandbox-memory`, `--sandbox-cpus` and `--sandbox-readonly` adjust the limits. The container shares the Docker
+daemon's kernel: this reduces what a hostile command can reach and is not a proof against every escape.
 
 ## Reading the result
 
@@ -90,7 +153,10 @@ The exit code is 0 when the mission is verified, or when it finished and you gav
 
 | `status` | Meaning |
 |---|---|
-| `verified` | every check passes, at least one was failing before the mission, and protected files are unchanged |
+| `verified` | every check and holdout passes, at least one check was failing before, the requested review finished, the record of changes is intact, protected files are unchanged, and no command created or changed a file outside the file tools |
+| `partially_verified` | the checks pass but one of those conditions does not hold; `verdict.review` and `verdict.integrity` say which |
+| `checkpoint_failed` | the record needed for the diff and rollback failed; nothing is claimed |
+| `apply_conflict` | isolated mission: the workspace changed meanwhile, so nothing was brought back |
 | `checks_passed_non_discriminating` | every check passes, but they already did before the mission, so they prove nothing about it |
 | `verification_failed` | the model reported completion and the checks disagree |
 | `holdout_failed` | the visible checks pass and a holdout does not: do not trust the change |
@@ -98,6 +164,10 @@ The exit code is 0 when the mission is verified, or when it finished and you gav
 | `model_finished_unverified` | no check was given; the answer is only the model's claim |
 | `budget_exhausted`, `repeated_action`, `invalid_action` | stopped before success |
 | `failed` | environment error, described in `error` |
+
+`outcome` condenses the status into `verified`, `partial`, `unverified`, `blocked` or `failed`. `verdict` keeps the
+facts apart: how the run ended, checks, holdout, review and integrity. A test runner that writes reports into the
+workspace makes the result partial: send them outside it. `.coverage`, `.pytest_cache` and `__pycache__` are ignored.
 
 **`verified` means your checks pass. It does not mean the change is correct.** A model can satisfy a weak test
 without solving the problem, for example by special-casing the tested inputs. Read the `diff` field before you keep
@@ -115,8 +185,9 @@ potklin log <mission>
 The mission id is printed on standard error as soon as the mission starts, so an interrupted run can still be undone.
 Try without `--force` first; it is needed when a write was cut off half-way, and it overwrites later edits. Whatever
 cannot be restored is listed under `unrestored`, its previous content stays in the journal, and the exit code is 1.
-Rollback covers the file tools only: **whatever a command changed is not recorded and is not undone.** Use version
-control for anything you cannot afford to lose.
+`rollback` covers the file tools only: **whatever a command changed is not undone by it.** The mission reports such
+files in `untracked_changes`. To be able to undo command effects too, use `--isolate`, and use version control for
+anything you cannot afford to lose.
 
 The journal lives in `~/.potklin/journal.sqlite3`. Its event log holds tool names and outcomes, not file content.
 Its checkpoint table does hold the previous content of every file a mission changed, until that mission is rolled back.
@@ -133,15 +204,20 @@ Enforced by the runtime, whatever the model replies:
 - no shell and no model-written command line; a program name that resolves inside the workspace is refused;
 - commands do not inherit environment variables whose name suggests a secret;
 - a file can only be changed after it was read, and only if it has not changed since;
-- the model cannot launch desktop applications from a mission.
+- the model cannot launch desktop applications from a mission;
+- a mission that edits an existing test, or a file a check command names, cannot end `verified` unless you name it
+  in `--only` without a wildcard;
+- processes a command leaves behind are killed when it ends, its output is cut at 20 MB, and `.netrc`, `.npmrc`,
+  `.pypirc`, `.ssh`, `.aws`, `.azure`, `.gnupg`, `.git-credentials` and SSH private keys cannot be read or written;
+- files that run by themselves (CI workflows, git and husky hooks, devcontainers, `.gitattributes`, `.envrc`,
+  `conftest.py`, `sitecustomize.py`, `.pth`) can be written by the file tools only when you name them in `--only`.
 
 Not enforced. Assume these are possible:
 
-- **Commands are not sandboxed.** With `--allow-write` and a command that runs workspace code (any test runner), the model
+- **Without `--sandbox`, commands are not sandboxed.** The result says so in `isolation`. With `--allow-write` and a command that runs workspace code (any test runner), the model
   can run any code as you: read your files, use the network, change things outside the workspace. The name filter on
   environment variables does not stop code from reading credentials on disk. Run such missions only on projects and
-  tasks you would let an unreviewed script run on, or declare a command that isolates itself, for example
-  `["docker", "run", "--rm", "--network", "none", "-v", "<workspace>:/work", "-w", "/work", "python:3.12", "python", "-m", "unittest"]`.
+  tasks you would let an unreviewed script run on, or use `--sandbox`.
 - **Prompt injection can succeed.** Text in a file can steer the model. Tool results are marked as data, but a local
   model may still obey them; this happened during evaluation. Limit the damage with `--only`, `--protect`,
   `--rollback-on-failure`, and by leaving out `--allow-delete` and `--allow-exec` when the workspace is not yours.

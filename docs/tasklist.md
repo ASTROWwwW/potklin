@@ -1,0 +1,58 @@
+# Task list
+
+The one place that tracks work to its validation. States: **todo**, **doing**, **implemented**, **tested** (offline
+tests, plus real containers where stated), **model** (validated on a real model), **blocked**.
+
+A scripted-model test proves what the runtime does, not that a real model does better.
+
+## Audit of the code at 1.0.0rc2
+
+| Modules | Use |
+|---|---|
+| `mission`, `execution`, `checkpoint`, `checks`, `core`, `mods` and the file, search and document tools, `ollama`, `context_policy`, `profile`, `__main__`, `ui` | runtime reached by `potklin` |
+| `browser_session`, `browser_agent`, `decompose`, `memory`, `semantic`, `sandbox`, `git_actions`, `github_actions`, `desktop`, `desktop_actions` | only through the experimental `python -m potklin.commands`; not part of a mission |
+| `workflows` | its dependency ordering now validates plans; its parallel executor is used by probes only |
+| `scheduling`, `accelerators`, `advanced_lab`, `browser` | probes and tests only |
+| `hierarchical`, `adaptive` | removed after their capabilities moved: planning and per-step runs to the orchestrator, bounded escalation to `auto`, the developer-supplied verifier to `Orchestrator(verifier=...)`, the live probe to `scripts/orchestrator_probe.py`. `decompose` (recursive tree, depth 3) stays behind `potklin.commands`; the orchestrator splits a failed step once |
+
+`ui` still calls the engine directly and does not go through the orchestrator.
+
+## Work
+
+| # | Work | State | Evidence and limits |
+|---|---|---|---|
+| 1 | Baseline | tested | 189 tests on Windows at `0b0a734` |
+| 2 | Verdict: no `verified` without finished review, intact checkpoint and unexplained-change check | tested | `tests/test_verdict.py` |
+| 3 | Docker sandbox | tested | real containers on Windows and Linux CI; Linux mount-swap test needs the CI result |
+| 3 | Isolated missions: rehearsal, apply, undo, recover | tested | crash points simulated, not by killing the process |
+| 3 | Windows Sandbox, bubblewrap, macOS sandbox backends | todo | Docker is the only isolating backend |
+| 4 | Resumable runs | tested | |
+| 5 | Planning and bounded subdivision | tested | scripted model only; effect on success unmeasured |
+| 6 | Repair and failure signatures | tested | scripted model only |
+| 7 | Runtime-kept record of omitted steps | tested | |
+| 7 | Structured working memory, incremental project index, context-size study | todo | |
+| 8 | Backend interface, llama.cpp comparison, placement, speculation, Intel accelerators | blocked | needs an idle machine: the one real run happened with the desktop in use and is not a measurement |
+| 9 | Skills in missions | todo | |
+| 9 | Persistent memory in missions | todo | `memory` and `semantic` stay explicit commands |
+| 10 | Teacher and student learning, later training | todo | waits for verified trajectories and a baseline |
+| 11 | Browser, desktop, documents and GitHub as mission tools; conversation continuity | todo | |
+| 12 | 40-run comparison of 1.0.0rc2, `standard` and `auto` on one Ollama session | blocked | same reason as 8; `scripts/agent_eval.py` to be given `--mode` |
+| 12 | At least 500 varied scenarios and the baselines A to E | todo | |
+| 3 | Proof integrity: changed tests, output and file caps, left-over processes, credential files, labelled containers | tested | a POSIX child that opens a new session escapes the host cleanup; total disk use of a mounted copy is not capped |
+| 13 | Prompt injection: capability tests and auto-running files | tested | an injected model can still write wrong content to any writable path |
+| 13 | Packaging, hardware diagnosis, licence choice (owner's decision) | todo | |
+
+## Real-model observations
+
+2026-11-30, `huihui_ai/Qwen3.6-abliterated:35b-a3b`, one mission with `--sandbox`: the model fixed the file, the
+check passed in the container and the review started; a later reply exceeded the 300 s timeout. The run ended
+`failed` and nothing was brought back. Replies took 12 to 144 s with other GPU applications running and 2.3 GB of
+commit memory free. The default reply timeout is now 600 s (`--model-timeout`). This is not a performance figure.
+
+## Known limits
+
+- Without `--isolate`, a command that changes files under `node_modules`, `venv` or cache folders is not detected.
+- Interrupted external effects of a command (network, files outside the workspace) cannot be undone or detected.
+- Files that run by themselves are protected from the file tools only; a command can still create them, which makes the
+  result partial.
+- On Windows, link creation needs a privilege, so some link tests are skipped there.
