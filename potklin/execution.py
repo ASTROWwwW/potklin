@@ -1,6 +1,6 @@
 """User-declared commands. The model picks a name; it never writes a command line.
 
-This is not a sandbox: a command that runs workspace code runs whatever the mission wrote.
+Without a sandbox, a command that runs workspace code runs whatever the mission wrote, as you.
 """
 import json
 import os
@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from .isolation import host_report
 from .programs import candidates
 
 NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,39}")
@@ -40,8 +41,9 @@ def kill_tree(process):
 
 
 class CommandSet:
-    def __init__(self, root, commands, timeout=120):
+    def __init__(self, root, commands, timeout=120, sandbox=None):
         self.root = Path(root).resolve(strict=True)
+        self.sandbox = sandbox
         if not 1 <= timeout <= 3600:
             raise ValueError("command timeout must be 1..3600 seconds")
         self.timeout = timeout
@@ -55,6 +57,9 @@ class CommandSet:
         if not isinstance(argv, list) or not argv or any(not isinstance(a, str) or not a or "\x00" in a for a in argv):
             raise ValueError("command must be a non-empty list of strings: " + name)
         program = argv[0]
+        if self.sandbox is not None:
+            # Resolved inside the image: a host path would mean nothing there.
+            return tuple(argv)
         if Path(program).is_absolute():
             found = program if Path(program).is_file() else None
         elif Path(program).name != program:
@@ -69,8 +74,19 @@ class CommandSet:
         return (str(Path(found).absolute()), *argv[1:])
 
     @classmethod
-    def load(cls, file, root, timeout=120):
-        return cls(root, json.loads(Path(file).read_text(encoding="utf-8-sig")), timeout)
+    def load(cls, file, root, timeout=120, sandbox=None):
+        return cls(root, json.loads(Path(file).read_text(encoding="utf-8-sig")), timeout, sandbox)
+
+    def isolation(self):
+        return host_report() if self.sandbox is None else self.sandbox.report()
+
+    def _stop(self, process, container):
+        # Killing the client leaves the container running, so it goes first.
+        try:
+            if container:
+                self.sandbox.remove(container)
+        finally:
+            kill_tree(process)
 
     @property
     def names(self):
@@ -79,21 +95,29 @@ class CommandSet:
     def run(self, name):
         if name not in self._commands:
             raise ValueError("unknown command; available: " + ", ".join(self.names))
+        if self.sandbox is None:
+            line, container, env = self._commands[name], None, clean_environment(os.environ)
+        else:
+            # This environment is for the docker client; the container only gets what the sandbox lists.
+            line, container = self.sandbox.command(self.root, self._commands[name])
+            env = dict(os.environ)
         with tempfile.TemporaryFile() as sink:
-            process = subprocess.Popen(self._commands[name], cwd=self.root, shell=False, stdin=subprocess.DEVNULL,
-                                       stdout=sink, stderr=subprocess.STDOUT, env=clean_environment(os.environ),
+            process = subprocess.Popen(line, cwd=self.root, shell=False, stdin=subprocess.DEVNULL,
+                                       stdout=sink, stderr=subprocess.STDOUT, env=env,
                                        start_new_session=sys.platform != "win32")
             timed_out = False
             try:
                 process.wait(timeout=self.timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                kill_tree(process)
+                self._stop(process, container)
             except BaseException:
-                kill_tree(process)
+                self._stop(process, container)
                 raise
             size = sink.seek(0, os.SEEK_END)
             sink.seek(max(0, size - OUTPUT_TAIL))
             output = sink.read().decode("utf-8", errors="replace")
+        if container and not timed_out and process.returncode == 125 and "docker:" in output:
+            raise RuntimeError("sandbox failed to start: " + output[-300:])
         return {"name": name, "exit_code": -1 if timed_out else process.returncode, "timed_out": timed_out,
                 "output": output, "output_truncated": size > OUTPUT_TAIL}

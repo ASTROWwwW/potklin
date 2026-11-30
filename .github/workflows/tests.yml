@@ -22,6 +22,17 @@ jobs:
       - run: python -m pip install .
       - run: potklin --version
       - run: potklin tools
+  sandbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: docker pull -q python:3.12-slim
+      - run: python -m unittest tests.test_isolation -v 2>&1 | tee isolation.log
+      - run: '! grep -q "skipped" isolation.log'
   browser:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

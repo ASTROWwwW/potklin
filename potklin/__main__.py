@@ -16,11 +16,13 @@ from . import __version__, profile
 from .checkpoint import Checkpoints
 from .core import Executor, Journal
 from .execution import CommandSet
+from .isolation import DockerSandbox
 from .manifests import MANIFESTS
 from .mission import MissionRunner
 from .mods import Workspace, build_registry
 from .ollama import Ollama
 from .router import route
+from .staging import Stage
 
 DEFAULT_MODEL = "huihui_ai/Qwen3.6-abliterated:35b-a3b"
 DEFAULT_MODS = ["filesystem", "coding"]
@@ -57,6 +59,22 @@ def parser():
     mission.add_argument("--holdout", action="append", default=[], help="check the model never sees, run once at the end")
     mission.add_argument("--protect", action="append", default=[], help="path or glob the mission must not change")
     mission.add_argument("--rollback-on-failure", action="store_true")
+    mission.add_argument("--isolate", action="store_true",
+                         help="work on a copy; only a verified result is brought back, and it can be undone")
+    mission.add_argument("--apply", choices=["verified", "never"], default="verified",
+                         help="with --isolate, when to bring the changes back")
+    mission.add_argument("--sandbox", metavar="IMAGE", help="run declared commands in this local Docker image, without network")
+    mission.add_argument("--sandbox-memory", default="2g")
+    mission.add_argument("--sandbox-cpus", type=float, default=2.0)
+    mission.add_argument("--sandbox-readonly", action="store_true", help="mount the workspace read-only for commands")
+    for name, text in (("apply", "bring the changes of an isolated mission back"),
+                       ("discard", "delete an isolated copy and its backups"),
+                       ("undo", "restore what the workspace held before an apply"),
+                       ("recover", "undo an apply that was interrupted")):
+        action = sub.add_parser(name, help=text)
+        action.add_argument("stage")
+        if name == "undo":
+            action.add_argument("--force", action="store_true", help="also overwrite files edited since the apply")
     rollback = sub.add_parser("rollback", help="undo the file writes of a mission")
     rollback.add_argument("mission")
     rollback.add_argument("--force", action="store_true", help="also overwrite files edited since the mission")
@@ -90,6 +108,25 @@ def journal_path(value):
     return folder / "journal.sqlite3"
 
 
+def staging_home(a):
+    return Path(journal_path(a.journal)).resolve().parent / "staging"
+
+
+def stage_command(a):
+    stage = Stage.open(staging_home(a), a.stage)
+    if a.command == "discard":
+        stage.discard()
+        show({"discarded": a.stage})
+        return 0
+    if a.command == "apply":
+        result = stage.apply()
+        show(result)
+        return 1 if result["conflicts"] or result["refused"] else 0
+    result = stage.recover() if a.command == "recover" else stage.undo(a.force)
+    show(result)
+    return 1 if result["incomplete"] else 0
+
+
 def progress(kind, detail):
     label = {"started": "mission", "step": "tool", "rejected": "rejected reply", "checks_failed": "checks failed",
              "review": "review"}[kind]
@@ -111,26 +148,76 @@ def mission_scope(a):
     a.command_timeout = a.command_timeout if a.command_timeout is not None else scope.get("command_timeout", 120)
     a.rollback_on_failure = a.rollback_on_failure or scope.get("rollback_on_failure", False)
     a.review = a.review if a.review is not None else scope.get("review", True)
+    a.isolate = a.isolate or scope.get("isolate", False)
+    a.sandbox = a.sandbox or scope.get("sandbox")
     return scope.get("commands")
+
+
+def load_commands(a, declared, root):
+    if declared is None and not a.commands:
+        if a.sandbox:
+            raise ValueError("--sandbox isolates declared commands; declare some or drop it")
+        return None
+    if not a.allow_exec:
+        raise PermissionError("declared commands require --allow-exec: they run workspace code, without a sandbox "
+                              "unless --sandbox is given")
+    if declared is None:
+        declared = json.loads(Path(a.commands).read_text(encoding="utf-8-sig"))
+    if a.isolate:
+        source = os.path.normcase(str(Path(a.workspace).resolve()))
+        for argv in declared.values() if isinstance(declared, dict) else ():
+            if any(isinstance(x, str) and source in os.path.normcase(x) for x in argv[1:]):
+                raise ValueError("with --isolate, commands must use relative paths: an absolute one would leave the staged copy")
+    sandbox = DockerSandbox(a.sandbox, a.sandbox_memory, a.sandbox_cpus, readonly_workspace=a.sandbox_readonly,
+                            root=a.workspace) if a.sandbox else None
+    if sandbox:
+        sandbox.protected = tuple(p for p in a.protect if not set("*?") & set(p))
+    return CommandSet(root, declared, a.command_timeout, sandbox)
+
+
+def finish_stage(stage, result, policy):
+    """Bring a verified result back; keep anything else aside for the user to judge."""
+    stage.save(mission=result["mission"])
+    report = {"id": stage.id, "applied": [], "conflicts": [], "refused": [], "pending": False}
+    delta = stage.delta()
+    if not any(delta.values()):
+        stage.discard()
+        report["id"] = None
+    elif result["verified"] and policy == "verified":
+        report.update(stage.apply())
+        if report["conflicts"] or report["refused"]:
+            report["pending"] = True
+            result.update(status="apply_conflict", outcome="blocked", verified=False)
+    else:
+        report.update(pending=True, delta=delta, folder=str(stage.tree))
+    result["stage"] = report
 
 
 def run_mission(a, journal):
     declared = mission_scope(a)
-    if (a.commands or declared is not None) and not a.allow_exec:
-        raise PermissionError("declared commands require --allow-exec: they run workspace code without a sandbox")
-    if declared is not None:
-        commands = CommandSet(a.workspace, declared, a.command_timeout)
-    else:
-        commands = CommandSet.load(a.commands, a.workspace, a.command_timeout) if a.commands else None
-    registry = build_registry(a.workspace, commands)
     if not 8192 <= a.context <= 262144:
         raise ValueError("--context must be within 8192..262144")
-    # About two characters of history per token left once the reply and the tool schemas are reserved.
-    budget = max(4000, min(128000, (a.context - 6000) * 2))
-    runner = MissionRunner(registry, journal, Ollama(a.model, context=a.context), Workspace(a.workspace), commands, progress, budget)
-    mods = set(a.mods) | ({"commands"} if commands else set())
-    result = runner.run(a.request, mods, a.steps, a.think, a.allow_write, a.check, a.protect, a.rollback_on_failure,
-                        a.allow_delete, a.only, a.holdout, a.review)
+    # Fail on a bad command set or an unavailable sandbox before anything is copied.
+    commands = load_commands(a, declared, a.workspace)
+    stage = Stage.create(a.workspace, staging_home(a)) if a.isolate else None
+    root = stage.tree if stage else a.workspace
+    try:
+        if stage and commands:
+            commands = load_commands(a, declared, root)
+        registry = build_registry(root, commands)
+        # About two characters of history per token left once the reply and the tool schemas are reserved.
+        budget = max(4000, min(128000, (a.context - 6000) * 2))
+        runner = MissionRunner(registry, journal, Ollama(a.model, context=a.context), Workspace(root), commands, progress, budget)
+        mods = set(a.mods) | ({"commands"} if commands else set())
+        result = runner.run(a.request, mods, a.steps, a.think, a.allow_write, a.check, a.protect, a.rollback_on_failure,
+                            a.allow_delete, a.only, a.holdout, a.review)
+        result["isolation"] = commands.isolation() if commands else None
+        if stage:
+            finish_stage(stage, result, a.apply)
+    except BaseException:
+        if stage and stage.folder.exists():
+            print(f"[stage] kept: {stage.id}", file=sys.stderr)
+        raise
     show(result)
     if result["verified"]:
         return 0
@@ -158,6 +245,8 @@ def dispatch(a):
     if a.command == "plan":
         show(Ollama(a.model).propose(a.request, build_registry(a.workspace).select(a.mods)))
         return 0
+    if a.command in {"apply", "discard", "undo", "recover"}:
+        return stage_command(a)
     journal = Journal(journal_path(a.journal))
     try:
         if a.command == "mission":

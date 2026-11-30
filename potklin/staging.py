@@ -1,0 +1,218 @@
+"""Run a mission on a copy of the workspace, then bring its changes back as one recoverable step.
+
+The copy isolates changes, not processes: only a sandbox stops a command from writing elsewhere.
+"""
+import json
+import os
+import shutil
+import stat
+import uuid
+from pathlib import Path
+from . import tree
+from .checks import HEAVY_DIRS, NEVER_WALKED
+from .edits import write_atomic
+from .mods import Workspace, is_protected_name
+
+MAX_COPY_FILES = 100000
+MAX_COPY_BYTES = 2_147_483_648
+NOT_COPIED = frozenset(NEVER_WALKED - {".git"} | {".potklin"})
+# Compared and brought back. The rest is copied for the commands to use, and never written back.
+UNTRACKED = frozenset(NEVER_WALKED | HEAVY_DIRS | {".potklin"})
+
+
+def is_secret(relative):
+    return any(is_protected_name(part) and part.casefold() != ".git" for part in relative.split("/"))
+
+
+def manifest(root):
+    entries = tree.snapshot(root, UNTRACKED, MAX_COPY_FILES, MAX_COPY_BYTES)
+    return {path: digest for path, digest in entries.items() if not is_secret(path)}
+
+
+def save_json(file, value):
+    write_atomic(file, json.dumps(value, ensure_ascii=False, indent=1).encode("utf-8"))
+
+
+class Stage:
+    def __init__(self, folder):
+        self.folder = Path(folder)
+        self.tree = self.folder / "tree"
+        self.backup = self.folder / "backup"
+        self.state = json.loads((self.folder / "state.json").read_text(encoding="utf-8"))
+        self.source = Path(self.state["source"])
+
+    @property
+    def id(self):
+        return self.folder.name
+
+    def save(self, **updates):
+        self.state.update(updates)
+        save_json(self.folder / "state.json", self.state)
+
+    @classmethod
+    def create(cls, source, home):
+        source = Path(source).resolve(strict=True)
+        home = Path(home).resolve()
+        if home.is_relative_to(source):
+            raise ValueError("the staging folder cannot live inside the workspace")
+        folder = home / uuid.uuid4().hex
+        (folder / "tree").mkdir(parents=True)
+        try:
+            skipped = copy_tree(source, folder / "tree")
+            baseline = manifest(folder / "tree")
+            if manifest(source) != {**baseline, **{p: v for p, v in manifest(source).items() if p in skipped}}:
+                raise ValueError("the workspace changed while it was being copied; try again")
+        except BaseException:
+            shutil.rmtree(folder, onexc=force_remove)
+            raise
+        save_json(folder / "state.json", {"source": str(source), "phase": "open", "baseline": baseline,
+                                          "skipped": sorted(skipped), "mission": None, "journal": []})
+        return cls(folder)
+
+    @classmethod
+    def open(cls, home, identifier):
+        if len(identifier) != 32 or any(c not in "0123456789abcdef" for c in identifier):
+            raise ValueError("invalid stage id")
+        folder = Path(home) / identifier
+        if not (folder / "state.json").is_file():
+            raise ValueError("unknown stage")
+        return cls(folder)
+
+    def delta(self):
+        return tree.changes(self.state["baseline"], manifest(self.tree))
+
+    def apply(self):
+        """Bring the stage back. All or nothing: any file edited meanwhile in the source blocks everything."""
+        self.require("open")
+        baseline, staged = self.state["baseline"], manifest(self.tree)
+        current = manifest(self.source)
+        delta = tree.changes(baseline, staged)
+        paths = sorted(delta["created"] + delta["modified"] + delta["deleted"])
+        unusable = [p for p in paths if staged.get(p, "").startswith("link:") or staged.get(p) in {"special", "unreadable"}
+                    or baseline.get(p, "").startswith("link:")]
+        conflicts = [p for p in paths if current.get(p) != baseline.get(p) and current.get(p) != staged.get(p)]
+        for path in paths:
+            try:
+                Workspace(self.source).path(path)
+            except PermissionError:
+                unusable.append(path)
+        if conflicts or unusable:
+            return {"applied": [], "conflicts": conflicts, "refused": sorted(set(unusable))}
+        self.record(paths, current, staged)
+        self.save(phase="applying")
+        try:
+            self.write([(e["path"], e["after"]) for e in self.state["journal"]], self.tree)
+        except OSError as error:
+            restored = self.recover()
+            raise OSError(f"apply failed and was undone ({restored}): {error}") from error
+        self.save(phase="applied")
+        return {"applied": paths, "conflicts": [], "refused": []}
+
+    def record(self, paths, before, after):
+        """Back up every original before the first write, so an interrupted apply can be undone."""
+        if self.backup.exists():
+            shutil.rmtree(self.backup, onexc=force_remove)
+        self.backup.mkdir()
+        journal = []
+        for number, path in enumerate(paths):
+            entry = {"path": path, "before": before.get(path), "after": after.get(path), "copy": None, "mode": None}
+            if entry["before"] is not None:
+                original = self.source / path
+                shutil.copyfile(original, self.backup / str(number))
+                entry["copy"], entry["mode"] = str(number), stat.S_IMODE(original.stat().st_mode)
+                if tree.fingerprint_file(self.backup / str(number)) != entry["before"]:
+                    raise ValueError("file changed while it was backed up: " + path)
+            journal.append(entry)
+        self.save(journal=journal)
+
+    def write(self, targets, origin=None):
+        """Remove first, then write: a case-only rename or a file replacing a folder needs that order."""
+        for path, _ in targets:
+            # Refuses a path that became a link, so neither chmod nor unlink can reach outside.
+            target = Workspace(self.source).path(path)
+            if target.is_file():
+                os.chmod(target, stat.S_IWRITE | stat.S_IMODE(target.stat().st_mode))
+                (self.source / path).unlink()
+                prune((self.source / path).parent, self.source)
+        for path, wanted in targets:
+            if wanted is None:
+                continue
+            target = Workspace(self.source).path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            file, mode = origin[path] if isinstance(origin, dict) else (origin / path, None)
+            data = file.read_bytes()
+            mode = stat.S_IMODE(file.stat().st_mode) if mode is None else mode
+            write_atomic(target, data)
+            os.chmod(target, mode)
+            if tree.fingerprint_file(target) != wanted:
+                raise OSError("written file does not match: " + path)
+
+    def restore(self, entries):
+        origin = {e["path"]: (self.backup / e["copy"], e["mode"]) for e in entries if e["copy"] is not None}
+        self.write([(e["path"], e["before"]) for e in entries], origin)
+
+    def recover(self):
+        """Undo an apply that never finished. Files someone changed since are left alone and reported."""
+        self.require("applying")
+        current = manifest(self.source)
+        ours = [e for e in self.state["journal"] if current.get(e["path"]) in (e["after"], None, e["before"])]
+        foreign = sorted(e["path"] for e in self.state["journal"] if e not in ours)
+        self.restore([e for e in ours if current.get(e["path"]) != e["before"]])
+        now = manifest(self.source)
+        incomplete = sorted(e["path"] for e in self.state["journal"] if now.get(e["path"]) != e["before"])
+        self.save(phase="open" if not incomplete else "applying")
+        return {"incomplete": incomplete, "foreign": foreign}
+
+    def undo(self, force=False):
+        """Put back what the source held before the apply."""
+        self.require("applied")
+        current = manifest(self.source)
+        entries = self.state["journal"]
+        conflicts = sorted(e["path"] for e in entries if current.get(e["path"]) not in (e["after"], e["before"]))
+        if conflicts and not force:
+            return {"restored": [], "conflicts": conflicts, "incomplete": sorted(e["path"] for e in entries)}
+        self.restore([e for e in entries if current.get(e["path"]) != e["before"]])
+        now = manifest(self.source)
+        incomplete = sorted(e["path"] for e in entries if now.get(e["path"]) != e["before"])
+        self.save(phase="undone" if not incomplete else "applied")
+        return {"restored": sorted(e["path"] for e in entries if e["path"] not in incomplete),
+                "conflicts": conflicts, "incomplete": incomplete}
+
+    def discard(self):
+        if self.state["phase"] == "applying":
+            raise ValueError("an apply was interrupted; recover it first, the backups are the only copy")
+        shutil.rmtree(self.folder, onexc=force_remove)
+
+    def require(self, phase):
+        if self.state["phase"] != phase:
+            raise ValueError(f"stage is {self.state['phase']}, expected {phase}")
+
+
+def force_remove(function, path, error):
+    """Git marks its objects read-only, which stops Windows from deleting them."""
+    if not isinstance(error, PermissionError):
+        raise error
+    os.chmod(path, stat.S_IWRITE)
+    function(path)
+
+
+def prune(folder, root):
+    while folder != root and folder.is_relative_to(root) and folder.is_dir() and not any(folder.iterdir()):
+        folder.rmdir()
+        folder = folder.parent
+
+
+def copy_tree(source, destination):
+    """Copy without secrets and without following links. Returns the relative paths left out."""
+    skipped, count, total = set(), 0, 0
+    for relative, path in tree.walk(source, NOT_COPIED):
+        if is_secret(relative) or tree.is_link(path) or not path.is_file():
+            skipped.add(relative)
+            continue
+        count, total = count + 1, total + path.stat().st_size
+        if count > MAX_COPY_FILES or total > MAX_COPY_BYTES:
+            raise ValueError(f"workspace too large to stage: over {MAX_COPY_FILES} files or {MAX_COPY_BYTES} bytes")
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target, follow_symlinks=False)
+    return skipped
