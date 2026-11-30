@@ -14,14 +14,13 @@ from dataclasses import asdict
 from pathlib import Path
 from . import __version__, profile, resources
 from . import checks as acceptance
+from .app import assemble
 from .checkpoint import Checkpoints
 from .core import Executor, Journal
 from .execution import CommandSet
 from .isolation import DockerSandbox
 from .manifests import MANIFESTS
-from .metrics import Metrics
-from .mission import MissionRunner
-from .mods import Workspace, build_registry
+from .mods import build_registry
 from .ollama import Ollama
 from .orchestrator import MODES, Contract, Orchestrator, RunStore
 from .router import route
@@ -259,14 +258,10 @@ def check_context(a):
 
 
 def build_orchestrator(a, journal, root, commands):
-    # About two characters of history per token left once the reply and the tool schemas are reserved.
-    budget = max(4000, min(128000, (a.context - 6000) * 2))
     if not 30 <= a.model_timeout <= 3600:
         raise ValueError("--model-timeout must be within 30..3600 seconds")
     model = Ollama(a.model, context=a.context, timeout=a.model_timeout)
-    runner = MissionRunner(build_registry(root, commands), journal, model, Workspace(root), commands, progress, budget,
-                           Metrics(resources.sample))
-    return Orchestrator(runner, RunStore(journal.db))
+    return assemble(model, journal, root, commands, a.context, progress)
 
 
 def conclude(result):
