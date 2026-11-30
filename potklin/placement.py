@@ -133,12 +133,23 @@ def choose(profiles, shape, digest, free_vram_mb, context, reserve_mb, fixed_mb,
                   f"no measured profile fits {available:.0f} MiB; {layers} of {shape.layers} layers are estimated to fit")
 
 
-def require_room(shape, choice, free_ram_gb, free_commit_gb, loaded, ram_reserve_gb):
-    """Refuse to load into a machine that cannot hold the part of the model left in main memory."""
-    if loaded:
-        return
+def host_gb(shape, choice):
     layers = shape.layers if choice.num_gpu is None else choice.num_gpu
-    needed = host_need_mb(shape, layers, choice.context) / 1024 + ram_reserve_gb
+    return host_need_mb(shape, layers, choice.context) / 1024
+
+
+def require_room(shape, choice, free_ram_gb, free_commit_gb, current, ram_reserve_gb):
+    """Refuse to load into a machine that cannot hold the part of the model left in main memory.
+
+    `current` is the layout this manager has loaded, if any: only what it holds comes back before the new load.
+    """
+    returned = 0.0 if current is None else host_gb(shape, current)
+    new = host_gb(shape, choice)
+    # A reload that asks no more of main memory than it gives back adds no pressure. Unloading also returns commit
+    # for video memory, so what is free while loaded says nothing about such a reload.
+    if current is not None and new <= returned:
+        return
+    needed = new + ram_reserve_gb - returned
     if free_ram_gb is not None and free_ram_gb < needed:
         raise ResourceExhausted(f"{free_ram_gb} GB of memory free, {needed:.1f} GB needed to load without swapping; "
                                 "close applications or use a smaller model")

@@ -59,10 +59,16 @@ class Decisions(unittest.TestCase):
     def test_loading_is_refused_when_it_would_swap(self):
         choice = placement.Choice(10, 8192, None, "estimated", "")
         with self.assertRaisesRegex(placement.ResourceExhausted, "needed to load"):
-            placement.require_room(SHAPE, choice, 8.0, 20.0, False, 4.0)
+            placement.require_room(SHAPE, choice, 8.0, 20.0, None, 4.0)
         with self.assertRaisesRegex(placement.ResourceExhausted, "commit"):
-            placement.require_room(SHAPE, choice, 60.0, 0.9, False, 4.0)
-        placement.require_room(SHAPE, choice, 1.0, 0.1, True, 4.0)
+            placement.require_room(SHAPE, choice, 60.0, 0.9, None, 4.0)
+        # Reloading the same layout, or one with fewer layers in main memory, adds no pressure.
+        placement.require_room(SHAPE, choice, 1.0, 0.1, choice, 4.0)
+        placement.require_room(SHAPE, placement.Choice(30, 8192, None, "estimated", ""), 1.0, 0.1, choice, 4.0)
+        # Moving most of the model to main memory is checked, counting only what the old layout returns.
+        moved = placement.Choice(2, 8192, None, "estimated", "")
+        with self.assertRaisesRegex(placement.ResourceExhausted, "needed to load"):
+            placement.require_room(SHAPE, moved, 2.0, 30.0, placement.Choice(36, 8192, None, "estimated", ""), 4.0)
 
     def test_a_collapse_needs_several_slow_replies_of_enough_tokens(self):
         watch = placement.Watch(expected=30)

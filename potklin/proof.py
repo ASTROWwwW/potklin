@@ -25,7 +25,8 @@ def prove(stage, specs, commands_for):
     dependencies = dependency_stamps(stage.source)
     trial = stage.rehearse()
     try:
-        binding = {"source": trial.state["baseline"], "dependencies": dependencies, "delta": stage.proposal()}
+        # Taken from the copy the checks run on: apply then refuses any byte that differs from it.
+        binding = {"source": trial.state["baseline"], "dependencies": dependencies, "delta": trial.proposal()}
         workspace = Workspace(trial.tree)
         files = [c for c in specs if c.kind != "command"]
         runs = [c for c in specs if c.kind == "command"]

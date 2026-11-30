@@ -4,6 +4,7 @@ A request may be cancelled and sent again after a reconfiguration: nothing runs 
 so sending it twice has no side effect.
 """
 import json
+import time
 from . import placement, resources
 from .ollama import ModelTimeout
 
@@ -27,6 +28,8 @@ class Governor:
         self.watch = None
         self.collapsed = False
         self.avoid = set()
+        # True once a reply came from a load this manager asked for. Another program's model is left alone.
+        self.owns = False
         self.history = []
 
     @property
@@ -52,7 +55,7 @@ class Governor:
     def configure(self, context, why):
         """Choose for the memory free now, counting what the current load would give back."""
         self.describe()
-        held = self.client.vram_held()
+        held = self.client.vram_held() if self.owns else 0
         readings = self.sample()
         if "vram_total_mb" not in readings:
             self.history.append({"why": why, "choice": "unchanged", "reason": "video memory cannot be read"})
@@ -64,9 +67,10 @@ class Governor:
         changed = self.choice is None or (choice.num_gpu, choice.context) != (self.choice.num_gpu, self.choice.context)
         if changed:
             placement.require_room(self.shape, choice, readings.get("ram_free_gb"), readings.get("commit_free_gb"),
-                                   held > 0, self.ram_reserve_gb)
-            if held:
+                                   self.choice if self.owns else None, self.ram_reserve_gb)
+            if self.owns:
                 self.client.unload()
+                self.owns = False
             self.client.context = choice.context
             if choice.num_gpu is None:
                 self.client.options.pop("num_gpu", None)
@@ -95,6 +99,10 @@ class Governor:
         try:
             reply = self.client.chat(messages, **request)
         except ModelTimeout as error:
+            past_deadline = self.client.not_after is not None and time.monotonic() >= self.client.not_after - 1
+            # The mission's own ceiling, or nothing to change: reloading would not help.
+            if past_deadline or self.choice is None:
+                raise
             if len([h for h in self.history if h["why"] == "reply timed out"]) >= RECONFIGURATIONS:
                 raise
             self.avoid.add(self.choice.name)
@@ -105,6 +113,7 @@ class Governor:
             if ENGINE_CRASH not in str(error) or self.choice is None:
                 raise
             reply = self.after_crash(messages, request, context, error)
+        self.owns = self.choice is not None
         speed, collapsed = self.watch.observe(reply.get("eval_count"), reply.get("eval_duration", 0) / 1e9) \
             if self.watch else (None, False)
         if collapsed and len([h for h in self.history if h["why"] == "decode speed collapsed"]) < RECONFIGURATIONS:
@@ -128,5 +137,7 @@ class Governor:
             raise placement.ResourceExhausted(f"the engine crashed twice: {str(again)[:300]}") from again
 
     def release(self):
-        self.client.unload()
-        self.choice = None
+        """Give the memory back, if this manager is the one that took it."""
+        if self.owns:
+            self.client.unload()
+        self.owns, self.choice = False, None

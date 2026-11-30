@@ -1,7 +1,7 @@
 """Ceilings on a whole mission: wall-clock time, and how much its workspace may grow."""
+import os
 import time
 from pathlib import Path
-from . import tree
 
 MAX_SECONDS = 86_400
 MAX_DISK_BYTES = 100 * 2**30
@@ -10,13 +10,22 @@ DISK_INTERVAL = 2.0
 
 
 def size_of(root):
-    total = 0
-    for _, path in tree.walk(root, frozenset()):
-        try:
-            total += path.lstat().st_size
-        except FileNotFoundError:
-            pass
-    return total
+    """(bytes, partial). Folders that vanish during the walk are ordinary; ones that cannot be read make it partial.
+    Links are not followed."""
+    total, unread = 0, []
+
+    def skipped(error):
+        if not isinstance(error, FileNotFoundError):
+            unread.append(error)
+
+    for base, folders, names in os.walk(root, followlinks=False, onerror=skipped):
+        folders[:] = [f for f in folders if not os.path.isjunction(os.path.join(base, f))]
+        for name in names:
+            try:
+                total += os.lstat(os.path.join(base, name)).st_size
+            except OSError as error:
+                skipped(error)
+    return total, bool(unread)
 
 
 class Limits:
@@ -26,9 +35,16 @@ class Limits:
         self.root = None if root is None else Path(root)
         self.max_seconds, self.max_disk_bytes = max_seconds, max_disk_bytes
         self.started = time.monotonic() - spent
-        self.baseline = baseline if baseline is not None else (0 if self.root is None else size_of(self.root))
+        # True once some part of the workspace could not be measured: the ceiling then proves less.
+        self.partial = False
+        self.baseline = baseline if baseline is not None else (0 if self.root is None else self.measure())
         self.reason = None
         self.measured = 0.0
+
+    def measure(self):
+        total, partial = size_of(self.root)
+        self.partial = self.partial or partial
+        return total
 
     def spent(self):
         return time.monotonic() - self.started
@@ -44,14 +60,10 @@ class Limits:
             self.reason = f"the mission used its {self.max_seconds} s of time"
         elif disk and self.root is not None:
             self.measured = time.monotonic()
-            try:
-                grown = size_of(self.root) - self.baseline
-            except OSError as error:
-                self.reason = f"disk use can no longer be measured: {error}"
-            else:
-                if grown > self.max_disk_bytes:
-                    self.reason = (f"the workspace grew by {grown // 2**20} MiB, over the disk ceiling of "
-                                   f"{self.max_disk_bytes // 2**20} MiB")
+            grown = self.measure() - self.baseline
+            if grown > self.max_disk_bytes:
+                self.reason = (f"the workspace grew by {grown // 2**20} MiB, over the disk ceiling of "
+                               f"{self.max_disk_bytes // 2**20} MiB")
         return self.reason
 
     def breached_while_running(self):

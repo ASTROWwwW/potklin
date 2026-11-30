@@ -12,12 +12,18 @@ from .memory import SECRET
 
 BUNDLE_LIMIT = 12000
 MINIMUM_PAIRS = 10
-HOME = re.compile(r"(?i)([a-z]:[\\/]users[\\/]|/home/|/users/)[^\\/\s\"']+")
+# A name followed by another separator may hold spaces; a final one ends at the first blank.
+HOME = re.compile(r"(?i)([a-z]:[\\/]+users[\\/]+|/home/|/users/)(?:[^\\/\"'\r\n]{1,64}(?=[\\/])|[^\\/\s\"']+)")
 ADDRESS = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 
 
 def redact(text):
-    return ADDRESS.sub("[address removed]", HOME.sub(r"\1[user]", SECRET.sub("[secret removed]", text)))
+    text = ADDRESS.sub("[address removed]", HOME.sub(r"\1[user]", SECRET.sub("[secret removed]", text)))
+    # The account name also appears on its own, in prompts and error messages.
+    name = Path.home().name
+    if len(name) < 3:
+        return text
+    return re.sub(rf"(?i)(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])", "[user]", text)
 
 
 def bundle(run, include_changes=""):

@@ -310,6 +310,14 @@ def memory_command(a, journal):
     return 0
 
 
+def release_model(model):
+    if hasattr(model, "release"):
+        try:
+            model.release()
+        except (RuntimeError, ValueError, OSError) as error:
+            print(f"[resources] the model could not be released: {error}", file=sys.stderr)
+
+
 def build_orchestrator(a, journal, root, commands):
     if not 30 <= a.model_timeout <= 3600:
         raise ValueError("--model-timeout must be within 30..3600 seconds")
@@ -350,7 +358,10 @@ def run_mission(a, journal):
                             a.rollback_on_failure, stage=stage.id if stage else None, sandbox=sandbox, apply=a.apply,
                             max_seconds=a.max_minutes * 60, max_disk_mb=a.max_disk_mb, guidance=advice)
         orchestrator = build_orchestrator(a, journal, root, commands)
-        result = orchestrator.start(contract)
+        try:
+            result = orchestrator.start(contract)
+        finally:
+            release_model(orchestrator.runner.model)
         result["placement"] = getattr(orchestrator.runner.model, "history", None)
         result["isolation"] = commands.isolation() if commands else None
         result["guidance"] = used
@@ -358,8 +369,12 @@ def run_mission(a, journal):
             finish_stage(stage, result, a.apply, contract, lambda place: load_commands(a, declared, place))
         if a.memory and result["verified"]:
             # Only what the runtime observed about a proven run; nothing the model said.
-            notebook.Memory(journal.db).add("runtime:run " + result["run"], notebook.experience(result, a.request),
-                                            "experience", project_scope(a.workspace))
+            try:
+                notebook.Memory(journal.db).add("runtime:run " + result["run"], notebook.experience(result, a.request),
+                                                "experience", project_scope(a.workspace))
+            except ValueError as error:
+                # The mission is over and proven: not remembering it must not lose its result.
+                result["memory_error"] = str(error)
     except BaseException:
         if stage and stage.folder.exists():
             print(f"[stage] kept: {stage.id}", file=sys.stderr)
@@ -370,7 +385,7 @@ def run_mission(a, journal):
 def resume_run(a, journal):
     """Continue with the stored contract. Permissions are given again; isolation can never be dropped."""
     check_context(a)
-    state = RunStore(journal.db).load(a.run)
+    state = Orchestrator.upgrade(RunStore(journal.db).load(a.run))
     contract = state["contract"]
     stage = Stage.open(staging_home(a), contract["stage"]) if contract["stage"] else None
     declared = profile.load(a.profile, a.workspace).get("commands") if a.profile else None
@@ -387,7 +402,11 @@ def resume_run(a, journal):
     if stage and stage.state.get("clean") and commands and commands.sandbox:
         # Created clean by this run: whatever a command added since never came from the workspace.
         commands.sandbox.checked.add(stage.tree)
-    result = build_orchestrator(a, journal, root, commands).resume(a.run, vars(a), a.accept_changes)
+    orchestrator = build_orchestrator(a, journal, root, commands)
+    try:
+        result = orchestrator.resume(a.run, vars(a), a.accept_changes)
+    finally:
+        release_model(orchestrator.runner.model)
     result["isolation"] = commands.isolation() if commands else None
     if stage:
         finish_stage(stage, result, contract["apply"], Contract(**contract),

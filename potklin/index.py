@@ -58,7 +58,8 @@ def outline(suffix, text):
     if suffix == ".py":
         try:
             return python_outline(text)
-        except (SyntaxError, ValueError, RecursionError):
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            # The parser raises MemoryError on pathological nesting, far below any real shortage.
             return [], []
     symbols = []
     for number, line in enumerate(text.splitlines(), 1):

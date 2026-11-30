@@ -5,8 +5,8 @@ def symbols(workspace,path):
     data=workspace.read(path)["text"]
     try:
         tree=ast.parse(data)
-    except SyntaxError as e:
-        return {"path":path,"valid":False,"line":e.lineno}
+    except (SyntaxError, ValueError, RecursionError, MemoryError) as e:
+        return {"path":path,"valid":False,"line":getattr(e,"lineno",None)}
     nodes=[]
     for node in ast.walk(tree):
         if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef)):
