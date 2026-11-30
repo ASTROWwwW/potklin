@@ -32,21 +32,6 @@ def manifest(root):
     return {path: digest for path, digest in entries.items() if not is_secret(path)}
 
 
-def aside(root):
-    """A stamp for every file of the copy that is never brought back, caches a test run rewrites excepted."""
-    stamps = {}
-    for relative, path in tree.walk(root, frozenset()):
-        parts = relative.split("/")
-        if not (set(parts[:-1]) & UNTRACKED or is_secret(relative)):
-            continue
-        if ".pytest_cache" in parts or relative == ".git/index" or ("__pycache__" in parts and relative.endswith(".pyc")):
-            continue
-        info = path.lstat()
-        # On Windows the third value is the creation time; elsewhere it moves on any change and cannot be set back.
-        stamps[relative] = [info.st_size, info.st_mtime_ns, info.st_ctime_ns]
-    return stamps
-
-
 def save_json(file, value):
     write_atomic(file, json.dumps(value, ensure_ascii=False, indent=1).encode("utf-8"))
 
@@ -58,6 +43,10 @@ class Stage:
         self.backup = self.folder / "backup"
         self.state = json.loads((self.folder / "state.json").read_text(encoding="utf-8"))
         self.source = Path(self.state["source"])
+
+    @property
+    def temporary(self):
+        return f".potklin-{self.id}-"
 
     @property
     def id(self):
@@ -85,7 +74,7 @@ class Stage:
             shutil.rmtree(folder, onexc=force_remove)
             raise
         save_json(folder / "state.json", {"source": str(source), "phase": "open", "baseline": baseline,
-                                          "aside": aside(folder / "tree"), "skipped": sorted(skipped), "mission": None,
+                                          "clean": clean, "skipped": sorted(skipped), "mission": None,
                                           "journal": [], "new_dirs": []})
         return cls(folder)
 
@@ -101,10 +90,22 @@ class Stage:
     def delta(self):
         return tree.changes(self.state["baseline"], manifest(self.tree))
 
-    def left_behind(self):
-        """Files of the copy that changed where nothing is ever brought back. A proof may depend on them."""
-        before, now = self.state["aside"], aside(self.tree)
-        return sorted(p for p in before.keys() | now.keys() if before.get(p) != now.get(p))
+    def rehearse(self):
+        """A fresh copy of the source plus only what apply would bring back.
+
+        The checks must pass there: whatever else the mission's copy holds never reaches the workspace.
+        """
+        trial = Stage.create(self.source, self.folder.parent, self.state["clean"])
+        delta = self.delta()
+        for path in delta["deleted"] + delta["modified"]:
+            (trial.tree / path).unlink(missing_ok=True)
+            prune((trial.tree / path).parent, trial.tree)
+        for path in delta["created"] + delta["modified"]:
+            if not tree.is_link(self.tree / path):
+                target = trial.tree / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(self.tree / path, target)
+        return trial
 
     def clashes(self, paths, current, leaving):
         """Source files the disk would treat as one of the paths although they are spelled differently."""
@@ -131,7 +132,7 @@ class Stage:
             except PermissionError:
                 unusable.append(path)
         if conflicts or unusable:
-            return {"applied": [], "conflicts": conflicts, "refused": sorted(set(unusable)), "left_behind": []}
+            return {"applied": [], "conflicts": conflicts, "refused": sorted(set(unusable))}
         self.record(paths, current, staged)
         self.save(phase="applying")
         steps = [(e["path"], e["after"], e["before"]) for e in self.state["journal"]]
@@ -141,7 +142,7 @@ class Stage:
             restored = self.recover()
             raise OSError(f"apply failed and was undone ({restored}): {error}") from error
         self.save(phase="applied")
-        return {"applied": paths, "conflicts": [], "refused": [], "left_behind": self.left_behind()}
+        return {"applied": paths, "conflicts": [], "refused": []}
 
     def record(self, paths, before, after):
         """Back up every original before the first write, so an interrupted apply can be undone."""
@@ -201,7 +202,7 @@ class Stage:
             file, mode = origin[path]
             data = file.read_bytes()
             mode = stat.S_IMODE(file.stat().st_mode) if mode is None else mode
-            write_atomic(target, data)
+            write_atomic(target, data, prefix=self.temporary)
             os.chmod(target, mode)
             if tree.fingerprint_file(target) != wanted:
                 raise OSError("written file does not match: " + path)
@@ -212,7 +213,7 @@ class Stage:
         for relative in folders:
             folder = self.source / relative
             if folder.is_dir():
-                for leftover in folder.glob(".potklin-*"):
+                for leftover in folder.glob(self.temporary + "*"):
                     if leftover.is_file() and not tree.is_link(leftover):
                         leftover.unlink()
         for name in sorted(self.state["new_dirs"], key=len, reverse=True):

@@ -203,8 +203,8 @@ class _Run:
         self.runner.on_event("started", self.mission)
         status, answer, error, final, baseline, started = "budget_exhausted", None, None, [], [], None
         try:
-            baseline = self.evaluate(self.checks) if self.carry is None else self.carry.baseline
             started = self.snapshot()
+            baseline = self.evaluate(self.checks) if self.carry is None else self.carry.baseline
             for _ in range(max_steps):
                 status_after, answer_after = self.step(think)
                 answer = answer_after if answer_after is not None else answer
@@ -254,6 +254,8 @@ class _Run:
     def measure(self, checks):
         if not checks:
             return []
+        if any(c.kind == "command" for c in checks):
+            self.runner.journal.append(self.mission, "command_started", {})
         return acceptance.evaluate(checks, self.runner.workspace, self.runner.commands)
 
     def evaluate(self, checks):

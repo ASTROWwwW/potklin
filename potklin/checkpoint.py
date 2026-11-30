@@ -110,6 +110,20 @@ class Checkpoints:
         """Every path a file tool of the mission recorded, whether or not it still differs."""
         return [path for (path,) in self.db.execute("SELECT DISTINCT path FROM checkpoints WHERE mission=?", (mission,))]
 
+    def supersede(self, mission, paths):
+        """Someone else now owns these files: rolling the mission back must stop short of their version.
+
+        The earlier pre-images are kept under another name, since they may be the only copy.
+        """
+        rows = self.db.execute("SELECT seq,root,path FROM checkpoints WHERE mission=?", (mission,)).fetchall()
+        if not rows:
+            return
+        key = keyer(Workspace(rows[0][1]).root)
+        taken = {key(p) for p in paths}
+        self.db.executemany("UPDATE checkpoints SET mission=? WHERE seq=?",
+                            [(mission + ":superseded", seq) for seq, _, path in rows if key(path) in taken])
+        self.db.commit()
+
     def paths(self, mission):
         """Files whose content now differs from what it was before the mission."""
         return sorted(item["path"] for item in self._pending(mission)[1] if item["current"] != item["original"])

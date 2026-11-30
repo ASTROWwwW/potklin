@@ -14,7 +14,7 @@ from itertools import islice
 from . import checks as acceptance
 from . import tree, verdict
 from .checkpoint import Checkpoints
-from .mission import Carry
+from .mission import TEST_ARTIFACTS, Carry
 from .planner import PlanError, make_plan
 
 # steps: default model replies for the whole run; repairs: extra attempts after a failed verification.
@@ -130,13 +130,15 @@ class Orchestrator:
                  "baseline": None, "integrity": [], "writes": 0, "tasks": [], "attempts": [], "signatures": [],
                  "repairs": 0, "failure": "", "inflight": None, "fingerprint": None, "outcome": None}
         started = self.snapshot()
+        if started is None and self.runner.commands is not None and checks:
+            state["integrity"].append("command effects are not tracked: the workspace is too large or unreadable")
         state["baseline"] = acceptance.evaluate(checks, self.runner.workspace, self.runner.commands) if checks else []
         state["fingerprint"] = self.snapshot()
         if started is not None and state["fingerprint"] is not None:
             effects = tree.changes(started, state["fingerprint"])
-            touched = effects["modified"] + effects["deleted"]
+            touched = sorted(set(effects["created"] + effects["modified"] + effects["deleted"]) - TEST_ARTIFACTS)
             if touched:
-                state["integrity"].append("verification changed existing files: " + ", ".join(touched)[:300])
+                state["integrity"].append("the first run of the checks created or changed files: " + ", ".join(touched)[:300])
         self.store.save(state)
         return self.drive(state)
 
@@ -166,13 +168,16 @@ class Orchestrator:
                                                     (state["id"], flight["event"])).fetchall()
             ran = any(kind == "command_started" for kind, _ in events)
             if ran and not accept_changes:
-                raise PermissionError("a command ran during the interrupted step and its effects are unknown; "
-                                      "inspect the workspace, then resume with --accept-changes")
+                raise PermissionError("a command ran during the interrupted step and its effects are unknown"
+                                      + self.describe_changes(state) + "; inspect the workspace, then resume with "
+                                      "--accept-changes")
             if self.checkpoints.mark(state["id"]) > flight["mark"]:
                 undone = self.checkpoints.rollback(state["id"], since=flight["mark"])
                 if undone["conflicts"] or undone["unrestored"]:
-                    raise PermissionError("the interrupted step cannot be undone, files changed since: "
-                                          + ", ".join(undone["conflicts"] + undone["unrestored"]))
+                    if not accept_changes:
+                        raise PermissionError("the interrupted step cannot be undone, files changed since: "
+                                              + ", ".join(undone["conflicts"] + undone["unrestored"])
+                                              + ". Resume with --accept-changes to keep them as they are")
             state["steps_used"] += sum(kind == "step" for kind, _ in events)
             state["inflight"] = None
             self.store.save(state)
@@ -180,20 +185,33 @@ class Orchestrator:
         if state["fingerprint"] is None or now is None:
             if not accept_changes:
                 raise PermissionError("the workspace cannot be compared with the saved state; resume with --accept-changes")
+            self.distrust(state, "resumed without being able to compare the workspace with the saved state")
         elif now != state["fingerprint"]:
             delta = tree.changes(state["fingerprint"], now)
             changed = sorted(delta["created"] + delta["modified"] + delta["deleted"])
             if not accept_changes:
                 raise PermissionError("the workspace changed since this run stopped: " + ", ".join(changed[:20])
                                       + ". Review the changes, then resume with --accept-changes")
+            self.checkpoints.supersede(state["id"], changed)
+            self.distrust(state, "resumed over changes this run did not verify: " + ", ".join(changed)[:300])
             for task in state["tasks"]:
                 if task["status"] == "done" and set(task["files"]) & set(changed):
                     task.update(status="pending", report="")
-        if accept_changes:
-            contract = state["contract"]
-            if contract["protect"]:
-                state["guarded"] = acceptance.fingerprint(self.runner.workspace.root, contract["protect"])
-            state["fingerprint"] = now
+        state["fingerprint"] = now
+
+    @staticmethod
+    def distrust(state, reason):
+        """From here the run can be partial at best, and never rolls back over someone else's version."""
+        state["integrity"].append(reason)
+        state["contract"]["rollback_on_failure"] = False
+
+    def describe_changes(self, state):
+        now = self.snapshot()
+        if now is None or state["fingerprint"] is None:
+            return ""
+        delta = tree.changes(state["fingerprint"], now)
+        changed = sorted(delta["created"] + delta["modified"] + delta["deleted"])
+        return " (differs from the last saved state: " + ", ".join(changed[:20]) + ")" if changed else ""
 
     def snapshot(self):
         if self.runner.workspace is None:
@@ -238,6 +256,9 @@ class Orchestrator:
         mode = MODES[state["contract"]["mode"]]
         while state["phase"] != "done":
             getattr(self, "phase_" + state["phase"])(state, mode)
+            if state["phase"] == "done":
+                # Saved with the phase: a crash before the report must not lose the verdict.
+                state["last"] = {**self.last, "observations": []}
             self.store.save(state)
             if state["status"] == "interrupted":
                 break
@@ -373,7 +394,7 @@ class Orchestrator:
         self.judge(state, mode, result, after="repair")
 
     def report(self, state):
-        result = dict(self.last)
+        result = dict(self.last or state["last"])
         interrupted = state["status"] == "interrupted"
         if not interrupted:
             state["status"] = "done"

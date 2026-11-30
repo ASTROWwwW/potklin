@@ -5,7 +5,7 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
-from .mods import is_protected_name
+from .mods import Workspace, is_protected_name
 from .programs import find_program
 from .tree import walk
 
@@ -76,8 +76,10 @@ class DockerSandbox:
                 "--env", "HOME=/tmp", "--env", "PYTHONDONTWRITEBYTECODE=1", "--env", "PYTHONIOENCODING=utf-8",
                 "--mount", self.mount(root, "", self.readonly_workspace)]
         for relative in self.protected:
-            if (root / relative).exists():
-                line += ["--mount", self.mount(root / relative, relative, True)]
+            # Refuses a path that a command has since turned into a link leading out of the copy.
+            path = Workspace(root).path(relative)
+            if path.exists():
+                line += ["--mount", self.mount(path, relative, True)]
         return line + ["--workdir", "/workspace", "--entrypoint", argv[0], self.image, *argv[1:]], name
 
     def remove(self, name):

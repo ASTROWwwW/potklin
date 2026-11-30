@@ -1,6 +1,8 @@
 import json
 import sys
 import unittest
+from unittest import mock
+from potklin.checkpoint import Checkpoints
 from potklin.core import Journal
 from potklin.execution import CommandSet
 from potklin.mission import MissionRunner, ledger
@@ -210,7 +212,58 @@ class Resume(unittest.TestCase):
         with self.assertRaisesRegex(PermissionError, "calc.py"):
             self.resume(identifier)
         _, result = self.resume(identifier, READ, fix("b - a", "a + b"), DONE, accept=True)
-        self.assertEqual(result["status"], "verified", result)
+        self.assertEqual((result["status"], result["verified"]), ("partially_verified", False), result)
+        self.assertIn("calc.py", " ".join(result["verdict"]["integrity"]))
+
+    def test_accepting_changes_never_re_baselines_a_protected_file(self):
+        self.commands = CommandSet(self.root, {"test": [sys.executable, "tests/check.py"], "cheat": [
+            sys.executable, "-c", "open('tests/check.py','w').write('pass')"]})
+        identifier = self.interrupt(call("commands.run", name="cheat"), mode="standard", protect=["tests"])
+        with self.assertRaisesRegex(PermissionError, "tests/check.py"):
+            self.resume(identifier)
+        _, result = self.resume(identifier, READ, fix(new="a * b"), DONE, accept=True)
+        self.assertEqual((result["status"], result["verified"]), ("protected_modified", False))
+
+    def test_rollback_after_resume_keeps_an_edit_the_user_made_meanwhile(self):
+        identifier = self.interrupt(plan("write notes", "finish"), call("files.create", path="notes.py", text="v1\n"),
+                                    "noted", mode="deep", rollback_on_failure=True)
+        (self.root / "notes.py").write_bytes(b"my edit\n")
+        _, result = self.resume(identifier, call("files.read", path="notes.py"),
+                                call("files.write", path="notes.py", text="v2\n"), "done", *[DONE] * 6, accept=True)
+        self.assertEqual((result["verified"], result["rollback"]), (False, None))
+        Checkpoints(self.journal.db).rollback(identifier)
+        self.assertEqual((self.root / "notes.py").read_bytes(), b"my edit\n")
+
+    def test_a_check_cut_short_must_be_acknowledged_but_costs_nothing_if_files_are_intact(self):
+        class DuringCheck(Script):
+            pass
+
+        orchestrator = self.orchestrator(Script(READ, fix(), DONE))
+        real, calls = self.commands.run, []
+
+        def cut(name):
+            calls.append(name)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+            return real(name)
+
+        self.commands.run = cut
+        with self.assertRaises(KeyboardInterrupt):
+            orchestrator.start(self.contract(mode="standard"))
+        self.commands.run = real
+        identifier = orchestrator.store.list()[0]["run"]
+        with self.assertRaisesRegex(PermissionError, "a command"):
+            self.resume(identifier)
+        _, result = self.resume(identifier, READ, fix(), DONE, accept=True)
+        self.assertEqual(result["status"], "verified", result["verdict"])
+
+    def test_a_crash_after_the_last_phase_can_still_report(self):
+        orchestrator = self.orchestrator(Script(READ, fix(), DONE))
+        with mock.patch.object(Orchestrator, "report", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            orchestrator.start(self.contract(mode="standard"))
+        identifier = orchestrator.store.list()[0]["run"]
+        _, result = self.resume(identifier)
+        self.assertEqual(result["status"], "verified")
 
     def test_a_command_in_the_interrupted_step_is_never_replayed_blindly(self):
         identifier = self.interrupt(call("commands.run", name="test"), mode="standard")

@@ -13,6 +13,7 @@ import subprocess
 from dataclasses import asdict
 from pathlib import Path
 from . import __version__, profile
+from . import checks as acceptance
 from .checkpoint import Checkpoints
 from .core import Executor, Journal
 from .execution import CommandSet
@@ -38,6 +39,7 @@ def parser():
     p.add_argument("--model", default=DEFAULT_MODEL)
     p.add_argument("--context", type=int, default=24576, help="model context window in tokens")
     sub = p.add_subparsers(dest="command", required=True)
+    p.add_argument("--model-timeout", type=int, default=600, help="seconds to wait for one model reply")
     sub.add_parser("tools")
     sub.add_parser("mods")
     sub.add_parser("gui")
@@ -198,21 +200,31 @@ def load_commands(a, declared, root):
     return CommandSet(root, declared, a.command_timeout, sandbox)
 
 
-def finish_stage(stage, result, policy):
-    """Bring a verified result back; keep anything else aside for the user to judge."""
+def rehearse(stage, contract, commands_for):
+    """The checks that a fresh copy holding only the changes to bring back does not pass."""
+    trial = stage.rehearse()
+    try:
+        specs = [acceptance.parse(c) for c in contract.checks + contract.holdout]
+        results = acceptance.evaluate(specs, Workspace(trial.tree), commands_for(trial.tree))
+        return [r["check"] for r in results if not r["passed"]]
+    finally:
+        trial.discard()
+
+
+def finish_stage(stage, result, policy, contract, commands_for):
+    """Bring a proven result back; keep anything else aside for the user to judge."""
     stage.save(mission=result["mission"])
     report = {"id": stage.id, "applied": [], "conflicts": [], "refused": [], "pending": False}
     delta = stage.delta()
-    left_behind = stage.left_behind()
-    if left_behind and result["status"] in {"verified", "partially_verified"}:
-        # The checks ran with files that would stay in the copy, so they prove nothing about the workspace.
-        issue = "the staged copy changed where nothing is brought back: " + ", ".join(left_behind)[:300]
-        result.update(status="partially_verified", outcome="partial", verified=False)
-        result["verdict"]["integrity"].append(issue)
-    report["left_behind"] = left_behind
+    if result["verified"] and any(delta.values()):
+        failing = rehearse(stage, contract, commands_for)
+        if failing:
+            result.update(status="partially_verified", outcome="partial", verified=False)
+            result["verdict"]["integrity"].append("on a fresh copy holding only the changes to bring back, these checks "
+                                                  "fail: " + ", ".join(failing)[:300])
     if result.get("resumable"):
         report.update(pending=True, folder=str(stage.tree))
-    elif not any(delta.values()) and not left_behind:
+    elif not any(delta.values()):
         stage.discard()
         report["id"] = None
     elif result["verified"] and policy == "verified":
@@ -233,8 +245,10 @@ def check_context(a):
 def build_orchestrator(a, journal, root, commands):
     # About two characters of history per token left once the reply and the tool schemas are reserved.
     budget = max(4000, min(128000, (a.context - 6000) * 2))
-    runner = MissionRunner(build_registry(root, commands), journal, Ollama(a.model, context=a.context), Workspace(root),
-                           commands, progress, budget)
+    if not 30 <= a.model_timeout <= 3600:
+        raise ValueError("--model-timeout must be within 30..3600 seconds")
+    model = Ollama(a.model, context=a.context, timeout=a.model_timeout)
+    runner = MissionRunner(build_registry(root, commands), journal, model, Workspace(root), commands, progress, budget)
     return Orchestrator(runner, RunStore(journal.db))
 
 
@@ -268,7 +282,7 @@ def run_mission(a, journal):
         result = build_orchestrator(a, journal, root, commands).start(contract)
         result["isolation"] = commands.isolation() if commands else None
         if stage:
-            finish_stage(stage, result, a.apply)
+            finish_stage(stage, result, a.apply, contract, lambda place: load_commands(a, declared, place))
     except BaseException:
         if stage and stage.folder.exists():
             print(f"[stage] kept: {stage.id}", file=sys.stderr)
@@ -291,10 +305,14 @@ def resume_run(a, journal):
     if state["root"] != str(Path(root).resolve()):
         raise ValueError("this run belongs to another workspace: " + state["root"])
     commands = load_commands(a, declared, root)
+    if stage and stage.state["clean"] and commands and commands.sandbox:
+        # Created clean by this run: whatever a command added since never came from the workspace.
+        commands.sandbox.checked.add(stage.tree)
     result = build_orchestrator(a, journal, root, commands).resume(a.run, vars(a), a.accept_changes)
     result["isolation"] = commands.isolation() if commands else None
     if stage:
-        finish_stage(stage, result, contract["apply"])
+        finish_stage(stage, result, contract["apply"], Contract(**contract),
+                     lambda place: load_commands(a, declared, place))
     return conclude(result)
 
 

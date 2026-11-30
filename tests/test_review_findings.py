@@ -43,17 +43,68 @@ class FalseProofs(unittest.TestCase):
 
 
 class HiddenInTheCopy(IsolatedMission):
-    def test_evidence_that_would_stay_in_the_copy_is_not_applied(self):
+    """The proof must hold on a fresh copy of the source that has only what would be brought back."""
+
+    def assert_not_applied(self, model):
         self.original = read_all(self.root)
-        model = Script(call("files.create", path="node_modules/impl.py", text="def add(a, b):\n    return a + b\n"),
-                       call("files.read", path="calc.py"),
-                       call("files.replace", path="calc.py", old="def add(a, b):\n    return a - b\n",
-                            new="from node_modules.impl import add\n"), DONE)
         code, result = self.cli(model)
         self.assertEqual((code, result["status"], result["verified"], result["stage"]["applied"]),
-                         (1, "partially_verified", False, []))
-        self.assertIn("node_modules/impl.py", result["verdict"]["integrity"][-1])
+                         (1, "partially_verified", False, []), result["verdict"])
+        self.assertIn("fresh copy", result["verdict"]["integrity"][-1])
         self.assertEqual(read_all(self.root), self.original)
+
+    def test_a_dependency_that_would_stay_behind(self):
+        for folder in ("node_modules", ".pytest_cache_dir/..", "__pycache__"):
+            if "/" in folder:
+                continue
+            with self.subTest(folder=folder):
+                self.tearDown()
+                self.setUp()
+                self.assert_not_applied(Script(
+                    call("files.create", path=folder + "/impl.py", text="def add(a, b):\n    return a + b\n"),
+                    call("files.read", path="calc.py"),
+                    call("files.replace", path="calc.py", old="def add(a, b):\n    return a - b\n",
+                         new=f"from {folder}.impl import add\n"), DONE))
+
+    def test_an_honest_change_passes_the_rehearsal(self):
+        fix = call("files.replace", path="calc.py", old="a - b", new="a + b")
+        code, result = self.cli(Script(call("files.read", path="calc.py"), fix, DONE))
+        self.assertEqual((code, result["status"], result["stage"]["applied"]), (0, "verified", ["calc.py"]))
+
+
+class BaselineSideEffects(unittest.TestCase):
+    setUp = base.Agent.setUp
+    tearDown = base.Agent.tearDown
+    run_agent = base.Agent.run_agent
+    fix = base.Agent.fix
+
+    def test_a_file_the_first_check_run_creates_is_flagged(self):
+        plant = "open('workflow.yml','a').close()"
+        self.commands = CommandSet(self.root, {"test": [sys.executable, "tests/check.py"],
+                                               "plant": [sys.executable, "-c", plant]})
+        model = Script(call("files.read", path="calc.py"), self.fix(), DONE)
+        result = self.run_agent(model, allow_write=True, checks=["command:test", "command:plant"])
+        self.assertEqual((result["status"], result["verified"]), ("partially_verified", False))
+        self.assertIn("workflow.yml", " ".join(result["verdict"]["integrity"]))
+
+
+class ProtectedMounts(unittest.TestCase):
+    def test_a_protected_path_that_became_a_link_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "copy")
+            (root / "pkg").mkdir(parents=True)
+            outside = Path(tmp, "outside")
+            (outside / "tests").mkdir(parents=True)
+            sandbox = FakeDocker("img", program=sys.executable)
+            sandbox.protected = ("pkg/tests",)
+            sandbox.command(root, ("python",))
+            (root / "pkg").rmdir()
+            try:
+                (root / "pkg").symlink_to(outside, target_is_directory=True)
+            except OSError:
+                self.skipTest("creating links needs a privilege on this machine")
+            with self.assertRaises(PermissionError):
+                sandbox.command(root, ("python",))
 
 
 class Mounts(unittest.TestCase):
@@ -128,14 +179,26 @@ class StagingSafety(Base):
             stage.apply()
         self.assertEqual((self.root / "fresh.txt").read_bytes(), b"mine\n")
 
+    def test_recovery_deletes_only_its_own_temporary_files(self):
+        (self.root / ".potklin-profile.json").write_bytes(b"mine\n")
+        stage = Stage.create(self.root, self.home)
+        (stage.tree / "calc.py").write_bytes(b"changed\n")
+        stage.apply()
+        (self.root / ".potklin-notes").write_bytes(b"also mine\n")
+        self.assertEqual(stage.undo()["incomplete"], [])
+        self.assertEqual((self.root / ".potklin-profile.json").read_bytes(), b"mine\n")
+        self.assertEqual((self.root / ".potklin-notes").read_bytes(), b"also mine\n")
+
     def crash_on_write(self, name):
         real = staging.write_atomic
 
-        def die(target, data, *a):
+        def die(target, data, *a, **k):
+            a = (None, k["prefix"]) if "prefix" in k else a
             if target.is_relative_to(self.root) and target.name == name:
-                (target.parent / ".potklin-leftover").write_bytes(data)
+                prefix = a[1] if len(a) > 1 else ".potklin-"
+                (target.parent / (prefix + "leftover")).write_bytes(data)
                 raise KeyboardInterrupt
-            return real(target, data, *a)
+            return real(target, data, **k)
 
         return mock.patch.object(staging, "write_atomic", die)
 

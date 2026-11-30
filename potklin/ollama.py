@@ -36,6 +36,8 @@ class Ollama:
             detail = error.read(300).decode("utf-8", errors="replace")
             kind = ModelReplyError if path == "/api/chat" and error.code == 500 and UNPARSEABLE.search(detail) else RuntimeError
             raise kind(f"Ollama returned HTTP {error.code}: {detail}") from error
+        except TimeoutError as error:
+            raise RuntimeError(f"no reply from the model within {self.timeout} s; see --model-timeout") from error
         except urllib.error.URLError as error:
             raise RuntimeError(f"Ollama unreachable on 127.0.0.1:11434 ({error.reason}); start it with 'ollama serve'") from error
 

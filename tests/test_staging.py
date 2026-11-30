@@ -84,12 +84,12 @@ class Staging(Base):
         self.edit(stage)
         real, calls = staging.write_atomic, []
 
-        def flaky(target, data, *a):
+        def flaky(target, data, *a, **k):
             if target.is_relative_to(self.root):
                 calls.append(target)
                 if len(calls) == 2:
                     raise OSError("disk full")
-            return real(target, data, *a)
+            return real(target, data, *a, **k)
 
         with mock.patch.object(staging, "write_atomic", flaky), self.assertRaisesRegex(OSError, "undone"):
             stage.apply()
@@ -101,10 +101,10 @@ class Staging(Base):
         self.edit(stage)
         real = staging.write_atomic
 
-        def die(target, data, *a):
+        def die(target, data, *a, **k):
             if target.is_relative_to(self.root):
                 raise KeyboardInterrupt
-            return real(target, data, *a)
+            return real(target, data, *a, **k)
 
         with mock.patch.object(staging, "write_atomic", die), self.assertRaises(KeyboardInterrupt):
             stage.apply()
