@@ -34,6 +34,8 @@ class Metrics:
                 entry[name] = reply[source]
         client = reply.get("client") or getattr(error, "partial", None) or {}
         entry.update({k: client[k] for k in ("first_output_s", "chunks", "phase") if client.get(k) is not None})
+        if reply.get("placement"):
+            entry["placement"] = reply["placement"]
         if reply.get("done_reason"):
             entry["done_reason"] = reply["done_reason"]
         if error is not None:

@@ -32,15 +32,17 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError("local endpoint redirected")
 
 class Ollama:
-    def __init__(self, model, context=8192, threads=8, timeout=300, deadline=1800):
+    def __init__(self, model, context=8192, threads=8, timeout=300, deadline=1800, options=None):
         """`timeout` bounds each silence, before the first output included; `deadline` bounds a whole reply."""
         self.model, self.context, self.threads, self.timeout = model, context, threads, timeout
+        # Extra engine options, such as num_gpu for the number of layers placed on the GPU.
+        self.options = dict(options or {})
         self.deadline = max(deadline, timeout)
         # A time.monotonic() instant past which no reply is awaited: the mission's own ceiling.
         self.not_after = None
 
     def open(self, path, data=None):
-        if path not in {"/api/tags", "/api/chat", "/api/ps", "/api/embed"}:
+        if path not in {"/api/tags", "/api/chat", "/api/ps", "/api/embed", "/api/show"}:
             raise ValueError("unsupported endpoint")
         req = urllib.request.Request("http://127.0.0.1:11434" + path,
             data=None if data is None else json.dumps(data).encode(),
@@ -107,6 +109,18 @@ class Ollama:
         loaded = self.request("/api/ps").get("models", [])
         return sum(m.get("size_vram", 0) for m in loaded if m.get("name") == self.model) // 2**20
 
+    def unload(self, wait=120):
+        """Release the model and wait until the engine no longer lists it."""
+        self.request("/api/chat", {"model": self.model, "messages": [], "stream": False, "keep_alive": 0})
+        end = time.monotonic() + wait
+        while any(m.get("name") == self.model for m in self.request("/api/ps").get("models", [])):
+            if time.monotonic() > end:
+                raise RuntimeError("the engine did not release the model")
+            time.sleep(1)
+
+    def show(self):
+        return self.request("/api/show", {"model": self.model})
+
     def models(self):
         return sorted(m["name"] for m in self.request("/api/tags")["models"])
 
@@ -114,7 +128,7 @@ class Ollama:
         body = {"model": self.model, "messages": messages, "stream": True,
                 "think": think, "keep_alive": "30m",
                 "options": {"num_ctx": self.context, "num_thread": self.threads,
-                            "num_predict": tokens, "temperature": 0, "seed": 42}}
+                            "num_predict": tokens, "temperature": 0, "seed": 42, **self.options}}
         if structured:
             body["format"] = "json"
         if tools:
