@@ -9,7 +9,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+from .containment import contain
 from .isolation import host_report
 from .programs import candidates
 
@@ -17,6 +19,8 @@ NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,39}")
 SECRET = re.compile(r"TOKEN|SECRET|PASS|CREDENTIAL|KEY|COOKIE|AUTH|SESSION|(^|_)PAT($|_)", re.I)
 URL_WITH_PASSWORD = re.compile(r"://[^/@\s:]*:[^/@\s]+@")
 OUTPUT_TAIL = 4000
+# Output goes to a temporary file: without a ceiling a looping command fills the disk until its timeout.
+MAX_OUTPUT = 20_000_000
 
 
 def clean_environment(source):
@@ -82,6 +86,19 @@ class CommandSet:
     def isolation(self):
         return host_report() if self.sandbox is None else self.sandbox.report()
 
+    def _wait(self, process, sink):
+        """Return (timed out, wrote too much)."""
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                process.wait(timeout=max(0.01, min(0.2, deadline - time.monotonic())))
+                return False, False
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    return True, False
+                if os.fstat(sink.fileno()).st_size > MAX_OUTPUT:
+                    return False, True
+
     def _stop(self, process, container):
         # Killing the client leaves the container running, so it goes first.
         try:
@@ -107,19 +124,22 @@ class CommandSet:
             process = subprocess.Popen(line, cwd=self.root, shell=False, stdin=subprocess.DEVNULL,
                                        stdout=sink, stderr=subprocess.STDOUT, env=env,
                                        start_new_session=sys.platform != "win32")
-            timed_out = False
+            release = None
             try:
-                process.wait(timeout=self.timeout)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                self._stop(process, container)
+                release = contain(process)
+                timed_out, flooded = self._wait(process, sink)
+                if timed_out or flooded:
+                    self._stop(process, container)
             except BaseException:
                 self._stop(process, container)
                 raise
+            finally:
+                if release:
+                    release()
             size = sink.seek(0, os.SEEK_END)
             sink.seek(max(0, size - OUTPUT_TAIL))
             output = sink.read().decode("utf-8", errors="replace")
-        if container and not timed_out and process.returncode == 125 and "docker:" in output:
+        if container and not timed_out and not flooded and process.returncode == 125 and "docker:" in output:
             raise RuntimeError("sandbox failed to start: " + output[-300:])
-        return {"name": name, "exit_code": -1 if timed_out else process.returncode, "timed_out": timed_out,
-                "output": output, "output_truncated": size > OUTPUT_TAIL}
+        return {"name": name, "exit_code": -1 if timed_out or flooded else process.returncode, "timed_out": timed_out,
+                "output_limit_hit": flooded, "output": output, "output_truncated": size > OUTPUT_TAIL}

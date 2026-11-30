@@ -1,6 +1,7 @@
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -116,6 +117,16 @@ class RealContainer(unittest.TestCase):
         result = self.run_python("x = bytearray(600 * 1024 * 1024); print('allocated')", memory="128m")
         self.assertNotEqual(result["exit_code"], 0, result["output"])
 
+    def test_one_file_cannot_fill_the_disk(self):
+        self.assert_blocked("f = open('big', 'wb'); f.seek(600 * 1024 * 1024); f.write(b'x'); f.close()")
+
+    def test_a_child_does_not_outlive_the_command(self):
+        spawn = ("import subprocess; subprocess.Popen(['python', '-c', "
+                 "\"import time; time.sleep(2); open('late.txt','w').write('x')\"])")
+        self.assertEqual(self.run_python(spawn)["exit_code"], 0)
+        time.sleep(4)
+        self.assertFalse((self.root / "late.txt").exists())
+
     def test_process_count_is_limited(self):
         code = ("import subprocess, sys\n"
                 "kids = []\n"
@@ -132,7 +143,8 @@ class RealContainer(unittest.TestCase):
         result = self.run_python("import subprocess, time; subprocess.Popen(['sleep', '60']); time.sleep(60)", timeout=3)
         self.assertTrue(result["timed_out"])
         sandbox = DockerSandbox(IMAGE)
-        left = sandbox.docker("ps", "-a", "--filter", "name=potklin-", "--format", "{{.Names}}").stdout.strip()
+        left = sandbox.docker("ps", "-a", "--filter", "label=io.potklin.sandbox=1",
+                              "--format", "{{.Names}}").stdout.strip()
         self.assertEqual(left, "")
 
 

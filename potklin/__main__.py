@@ -216,15 +216,21 @@ def finish_stage(stage, result, policy, contract, commands_for):
     stage.save(mission=result["mission"])
     report = {"id": stage.id, "applied": [], "conflicts": [], "refused": [], "pending": False}
     delta = stage.delta()
-    if result["verified"] and any(delta.values()):
-        failing = rehearse(stage, contract, commands_for)
-        if failing:
+    doubt = ""
+    if result["verified"]:
+        # Also with nothing to bring back: the proof may rest entirely on what would stay in the copy.
+        try:
+            failing = rehearse(stage, contract, commands_for)
+            if failing:
+                doubt = "on a fresh copy holding only the changes to bring back, these checks fail: " + ", ".join(failing)
+        except (OSError, RuntimeError, ValueError) as error:
+            doubt = f"the checks could not be replayed on a fresh copy: {type(error).__name__}: {error}"
+        if doubt:
             result.update(status="partially_verified", outcome="partial", verified=False)
-            result["verdict"]["integrity"].append("on a fresh copy holding only the changes to bring back, these checks "
-                                                  "fail: " + ", ".join(failing)[:300])
+            result["verdict"]["integrity"].append(doubt[:400])
     if result.get("resumable"):
         report.update(pending=True, folder=str(stage.tree))
-    elif not any(delta.values()):
+    elif not any(delta.values()) and not doubt:
         stage.discard()
         report["id"] = None
     elif result["verified"] and policy == "verified":
@@ -305,7 +311,7 @@ def resume_run(a, journal):
     if state["root"] != str(Path(root).resolve()):
         raise ValueError("this run belongs to another workspace: " + state["root"])
     commands = load_commands(a, declared, root)
-    if stage and stage.state["clean"] and commands and commands.sandbox:
+    if stage and stage.state.get("clean") and commands and commands.sandbox:
         # Created clean by this run: whatever a command added since never came from the workspace.
         commands.sandbox.checked.add(stage.tree)
     result = build_orchestrator(a, journal, root, commands).resume(a.run, vars(a), a.accept_changes)

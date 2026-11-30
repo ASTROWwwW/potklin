@@ -1,5 +1,6 @@
 """Bounded missions. Model output never grants new capabilities or defines success."""
 import json
+import re
 import subprocess
 import time
 import uuid
@@ -63,6 +64,26 @@ def named(relative, only):
     literal = [p for p in only if not set("*?") & set(p)]
     return any(acceptance.matches(relative, [p], allow=True) and (runs_by_itself(p) or p.count("/") == relative.count("/"))
                for p in literal)
+
+
+TEST_FOLDERS = {"tests", "test", "__tests__", "spec"}
+TEST_FILE = re.compile(r"(test_.*\.py|.*_test\.(py|go)|.*\.(test|spec)\.[cm]?[jt]sx?|conftest\.py)")
+
+
+def is_test(relative):
+    parts = relative.casefold().split("/")
+    return bool(TEST_FOLDERS & set(parts[:-1])) or bool(TEST_FILE.fullmatch(parts[-1]))
+
+
+def meant_to_change(relative, only):
+    """--only names this file, or the test folder holding it, without a wildcard."""
+    for pattern in only:
+        if set("*?") & set(pattern) or not acceptance.matches(relative, [pattern], allow=True):
+            continue
+        folder = pattern.replace("\\", "/").strip("/")
+        if folder.count("/") == relative.count("/") or folder.rsplit("/", 1)[-1].casefold() in TEST_FOLDERS:
+            return True
+    return False
 
 
 def short(value, limit=200):
@@ -245,8 +266,9 @@ class _Run:
             tampered = self.tampered()
         except Exception as e:
             status, error = "failed", short(f"{type(e).__name__}: {e}", 500)
-        changes, diff, rollback, checkpoint_failed = [], "", None, False
+        changes, diff, rollback, checkpoint_failed, weakened = [], "", None, False, []
         try:
+            weakened = self.weakened_tests()
             changes = self.checkpoints.paths(self.mission)
             diff = self.checkpoints.diff(self.mission) if changes else ""
             untracked = self.untracked(started)
@@ -254,7 +276,7 @@ class _Run:
             checkpoint_failed = True
             error = short(f"{error + '; ' if error else ''}checkpoint: {type(e).__name__}: {e}", 500)
         result = verdict.decide(status, bool(self.checks), baseline, final, held, tampered, self.review_state(),
-                                self.integrity(untracked), checkpoint_failed)
+                                self.integrity(untracked, weakened), checkpoint_failed)
         if rollback_on_failure and changes and result["status"] not in verdict.KEEPS_CHANGES:
             try:
                 rollback = self.checkpoints.rollback(self.mission)
@@ -307,8 +329,23 @@ class _Run:
         ours = {key(p) for p in self.checkpoints.written(self.mission)}
         return {kind: [p for p in paths if key(p) not in ours] for kind, paths in tree.changes(started, now).items()}
 
-    def integrity(self, untracked):
+    def weakened_tests(self):
+        """Existing tests, or files a check command names, that the model changed without being asked to."""
+        if not self.checks:
+            return []
+        named_by_checks = set()
+        for check in (*self.checks, *self.holdout):
+            if check.kind == "command" and self.runner.commands is not None:
+                arguments = self.runner.commands.declared[check.target][1:]
+                named_by_checks.update(a.replace("\\", "/").removeprefix("./").casefold() for a in arguments)
+        return [p for p in self.checkpoints.altered(self.mission)
+                if (is_test(p) or p.casefold() in named_by_checks) and not meant_to_change(p, self.only)]
+
+    def integrity(self, untracked, weakened):
         issues = list(self.carry.integrity) if self.carry is not None else []
+        if weakened:
+            issues.append("the mission changed tests its checks may rely on; name them in --only if that was the task: "
+                          + short(", ".join(weakened), 300))
         if self.verification_effects:
             issues.append("verification changed existing files: " + short(", ".join(sorted(self.verification_effects)), 300))
         if self.tracking_note:

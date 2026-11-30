@@ -15,7 +15,7 @@ from .search import search
 from .dependencies import inventory
 from .edits import MAX_FILE, overwrite, replace, digest
 from .file_actions import create, move, remove
-from .gitmod import inspect as inspect_git
+from .gitmod import CREDENTIAL_NAMES, inspect as inspect_git
 
 # Writing there can run code outside the mission (git hooks, editor tasks) or alter agent state.
 PROTECTED_NAMES = {".git", ".potklin", ".vscode", ".idea"}
@@ -26,7 +26,7 @@ DEVICE_NAME = re.compile(r"(?i)con|prn|aux|nul|conin\$|conout\$|clock\$|(com|lpt
 
 def is_protected_name(part):
     name = part.casefold()
-    return name in PROTECTED_NAMES or name == ".env" or (name.startswith(".env.") and name != ".env.example")
+    return name in PROTECTED_NAMES or name in CREDENTIAL_NAMES or name == ".env" or (name.startswith(".env.") and name != ".env.example")
 
 
 class Workspace:

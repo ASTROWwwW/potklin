@@ -155,10 +155,23 @@ class Orchestrator:
             raise PermissionError("grant again to resume: " + ", ".join("--" + m.replace("_", "-") for m in missing))
         if commands_digest(self.runner.commands) != contract["commands"]:
             raise PermissionError("the declared commands differ from the ones this run started with")
+        known = len(state["integrity"])
         self.settle(state, accept_changes)
+        if state["phase"] == "done" and len(state["integrity"]) > known:
+            self.revoke(state, state["integrity"][known:])
         state["status"] = "running"
         self.store.save(state)
         return self.drive(state)
+
+    def revoke(self, state, reasons):
+        """The verdict was saved before the report: what changed since then takes back what it proved."""
+        last, contract = state["last"], state["contract"]
+        status = "partially_verified" if last["status"] == "verified" else last["status"]
+        if contract["protect"] and acceptance.fingerprint(self.runner.workspace.root,
+                                                          contract["protect"]) != state["guarded"]:
+            status = "protected_modified"
+        last["verdict"]["integrity"] = list(dict.fromkeys(last["verdict"]["integrity"] + reasons))
+        last.update(status=status, outcome=verdict.OUTCOMES.get(status, "failed"), verified=False)
 
     def settle(self, state, accept_changes):
         """Bring the workspace back to a known state before doing anything else."""
@@ -192,8 +205,11 @@ class Orchestrator:
             if not accept_changes:
                 raise PermissionError("the workspace changed since this run stopped: " + ", ".join(changed[:20])
                                       + ". Review the changes, then resume with --accept-changes")
+            lost = sorted(set(self.checkpoints.written(state["id"])) & set(changed))
             self.checkpoints.supersede(state["id"], changed)
             self.distrust(state, "resumed over changes this run did not verify: " + ", ".join(changed)[:300])
+            if lost:
+                self.distrust(state, "the diff no longer shows what the run first wrote in: " + ", ".join(lost)[:300])
             for task in state["tasks"]:
                 if task["status"] == "done" and set(task["files"]) & set(changed):
                     task.update(status="pending", report="")

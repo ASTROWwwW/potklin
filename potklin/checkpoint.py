@@ -124,6 +124,11 @@ class Checkpoints:
                             [(mission + ":superseded", seq) for seq, _, path in rows if key(path) in taken])
         self.db.commit()
 
+    def altered(self, mission):
+        """Files that existed before the mission and are now different or gone."""
+        return sorted(i["path"] for i in self._pending(mission)[1]
+                      if i["before"] is not None and i["current"] != i["original"])
+
     def paths(self, mission):
         """Files whose content now differs from what it was before the mission."""
         return sorted(item["path"] for item in self._pending(mission)[1] if item["current"] != item["original"])

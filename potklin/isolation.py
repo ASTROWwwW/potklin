@@ -10,6 +10,8 @@ from .programs import find_program
 from .tree import walk
 
 LIMIT = re.compile(r"[1-9]\d{0,5}[mg]")
+LABEL = "io.potklin.sandbox=1"
+MAX_FILE_BYTES = 536_870_912
 HOST_WARNING = ("commands run directly on this machine with your user's file, network and process access; "
                 "this is not isolation")
 
@@ -69,7 +71,10 @@ class DockerSandbox:
         self.require_clean(root)
         name = "potklin-" + uuid.uuid4().hex
         user = "65534:65534" if sys.platform == "win32" else f"{os.getuid()}:{os.getgid()}"
-        line = [self.program, "run", "--rm", "--name", name, "--pull", "never", "--init",
+        # Labelled and named so that Potklin's containers can never be confused with anyone else's. They join
+        # no network and create no volume.
+        line = [self.program, "run", "--rm", "--name", name, "--label", LABEL, "--pull", "never", "--init",
+                "--ulimit", f"fsize={MAX_FILE_BYTES}",
                 "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,exec,size=256m",
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", str(self.pids),
                 "--memory", self.memory, "--memory-swap", self.memory, "--cpus", str(self.cpus), "--user", user,

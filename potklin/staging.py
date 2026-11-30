@@ -95,7 +95,7 @@ class Stage:
 
         The checks must pass there: whatever else the mission's copy holds never reaches the workspace.
         """
-        trial = Stage.create(self.source, self.folder.parent, self.state["clean"])
+        trial = Stage.create(self.source, self.folder.parent, self.state.get("clean", False))
         delta = self.delta()
         for path in delta["deleted"] + delta["modified"]:
             (trial.tree / path).unlink(missing_ok=True)
