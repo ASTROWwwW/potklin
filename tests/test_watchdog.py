@@ -66,7 +66,7 @@ class Gate(unittest.TestCase):
     def test_the_thread_samples_continuously_and_stops(self):
         seen = []
         dog = Watchdog(interval=0.02, sample=lambda: seen.append(1) or DIRE).start()
-        time.sleep(0.25)
+        wait_for(lambda: len(seen) > 3)
         dog.stop()
         count = len(seen)
         time.sleep(0.1)
@@ -84,9 +84,16 @@ class Gate(unittest.TestCase):
             return FINE
 
         dog = Watchdog(interval=0.01, sample=flaky).start()
-        time.sleep(0.15)
+        wait_for(lambda: len(calls) > 3)
         dog.stop()
         self.assertGreater(len(calls), 3)
+
+
+def wait_for(condition, seconds=10.0):
+    """A busy CI machine schedules threads late: wait for the fact, not for a fixed time."""
+    deadline = time.monotonic() + seconds
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.01)
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows performance counters")
