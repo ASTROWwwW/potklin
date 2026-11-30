@@ -32,6 +32,7 @@ jobs:
           python-version: '3.12'
       - run: docker pull -q python:3.12-slim
       - run: python -m unittest tests.test_isolation -v 2>&1 | tee isolation.log
+        shell: bash
       - run: '! grep -q "skipped" isolation.log'
   browser:
     runs-on: ubuntu-24.04
