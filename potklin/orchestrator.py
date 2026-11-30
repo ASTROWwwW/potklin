@@ -78,6 +78,21 @@ class RunStore:
             raise ValueError("unknown run")
         return json.loads(row[0])
 
+    def describe(self, identifier):
+        """Everything kept about one run, for a person: request, constraints, plan, evidence and budgets."""
+        state = self.load(identifier)
+        contract = state["contract"]
+        permissions = {k: contract[k] for k in ("allow_write", "allow_delete", "only", "protect", "mods")}
+        constraints = {k: contract[k] for k in ("mode", "checks", "review", "rollback_on_failure", "max_seconds",
+                                                "max_disk_mb", "sandbox", "apply")}
+        return {"run": state["id"], "status": state["status"], "phase": state["phase"], "outcome": state["outcome"],
+                "request": contract["request"], "permissions": {**permissions, "exec": bool(contract["commands"])},
+                "constraints": constraints, "tasks": state["tasks"], "attempts": state["attempts"],
+                "decisions": state.get("decisions", []), "integrity": state["integrity"],
+                "budget": {"replies": state["budget"], "replies_used": state["steps_used"],
+                           "seconds_used": round(state.get("seconds", 0), 1)},
+                "interrupted_step": state["inflight"]}
+
     def list(self, limit=20):
         rows = self.db.execute("SELECT state,updated FROM runs ORDER BY updated DESC LIMIT ?", (limit,))
         return [{"run": s["id"], "status": s["status"], "phase": s["phase"], "request": s["contract"]["request"][:120],
@@ -164,7 +179,7 @@ class Orchestrator:
                  "guarded": acceptance.fingerprint(root, contract.protect) if contract.protect else {},
                  "baseline": None, "integrity": [], "writes": 0, "tasks": [], "attempts": [], "signatures": [],
                  "repairs": 0, "failure": "", "inflight": None, "fingerprint": None, "outcome": None,
-                 "external": self.verifier is not None}
+                 "external": self.verifier is not None, "decisions": []}
         state.update(seconds=0.0, disk_baseline=self.limits.baseline)
         # On record before anything runs, with the state a resume will compare against.
         state["fingerprint"] = self.snapshot()
@@ -275,6 +290,7 @@ class Orchestrator:
     @staticmethod
     def distrust(state, reason):
         """From here the run can be partial at best, and never rolls back over someone else's version."""
+        Orchestrator.decide(state, "resume", "trust lowered", reason)
         state["integrity"].append(reason)
         state["contract"]["rollback_on_failure"] = False
 
@@ -321,8 +337,14 @@ class Orchestrator:
         state["steps_used"] += result["replies"]
         state["writes"] = result["writes"]
         state["integrity"] = result["verdict"]["integrity"]
-        state["attempts"].append({"task": label, "status": result["status"], "replies": result["replies"],
-                                  "seconds": round(result["seconds"], 2)})
+        state["attempts"].append({
+            "task": label, "status": result["status"], "replies": result["replies"],
+            "seconds": round(result["seconds"], 2),
+            # What the attempt proved or broke, kept for a resume and for anyone auditing the run.
+            "checks": [{"check": r["check"], "passed": r["passed"]} for r in result["checks"]],
+            "errors": [f"{o['error']}: {str(o.get('detail', ''))[:200]}" for o in result["observations"]
+                       if "error" in o and o["error"] != "review"][-10:],
+            "changes": result["changes"]})
         state["fingerprint"] = self.snapshot()
         state["inflight"] = None
         self.store.save(state)
@@ -371,6 +393,7 @@ class Orchestrator:
             return
         state["outcome"] = result["status"]
         state["failure"] = failure_report(result)
+        origin = state["phase"]
         seen = signature(result)
         repeated = seen in state["signatures"]
         state["signatures"].append(seen)
@@ -379,8 +402,12 @@ class Orchestrator:
             state["phase"] = "done"
             if repeated and result["status"] in RETRYABLE:
                 state["stop_reason"] = "the same failure twice"
+            reason = state.get("stop_reason") if repeated else \
+                "budget or repairs spent" if exhausted and result["status"] in RETRYABLE else "final status"
+            self.decide(state, origin, "stop", f"{result['status']}: {reason}")
             return
         state["phase"] = after
+        self.decide(state, origin, "continue with " + after, result["status"])
 
     def consult(self, result):
         """An external verifier can refuse any success, and can prove one that no check covered."""
@@ -392,6 +419,11 @@ class Orchestrator:
         elif status == "model_finished_unverified":
             status = "partially_verified" if result["verdict"]["integrity"] else "verified"
         result.update(status=status, outcome=verdict.OUTCOMES.get(status, "failed"), verified=status == "verified")
+
+    @staticmethod
+    def decide(state, where, decision, reason):
+        """Every choice the runtime makes about the run, with its reason."""
+        state.setdefault("decisions", []).append({"at": where, "decision": decision, "reason": str(reason)[:600]})
 
     def listing(self):
         if self.runner.workspace is None:
@@ -431,6 +463,8 @@ class Orchestrator:
         # One step is the task itself: splitting it would only add calls.
         state["tasks"] = self.new_tasks(steps) if len(steps) > 1 else []
         state["phase"] = "execute" if state["tasks"] else "verify"
+        self.decide(state, "plan", f"{len(state['tasks'])} steps" if state["tasks"] else "no decomposition",
+                    "; ".join(s["goal"] for s in steps)[:600])
 
     def notes(self, state, needed=None):
         reports = [f"- {t['id']} ({t['goal'][:100]}): observed: {self.summarise(t['evidence'])}; "
@@ -504,6 +538,7 @@ class Orchestrator:
             steps = self.ask_plan(state, task["goal"], failure_report(result))
         if len(steps) < 2:
             task.update(status="failed", report="")
+            self.decide(state, task["id"], "give up on the step", task["problem"])
             return
         children = self.new_tasks(steps, task["depth"] + 1, task["id"] + "x")
         for child in children:
@@ -514,6 +549,7 @@ class Orchestrator:
                 other["depends"] = [d for d in other["depends"] if d != task["id"]] + [c["id"] for c in children]
         at = state["tasks"].index(task)
         state["tasks"][at:at + 1] = children
+        self.decide(state, task["id"], f"split into {len(children)} steps", task["problem"])
 
     def phase_verify(self, state, mode):
         result = self.attempt(state, "verify", state["contract"]["request"], max(1, min(DIRECT_STEPS, self.left(state))),

@@ -329,6 +329,28 @@ class Resume(unittest.TestCase):
             self.resume(result["run"])
 
 
+class Checkpointed(unittest.TestCase):
+    setUp = base.Agent.setUp
+    tearDown = base.Agent.tearDown
+    orchestrator = Orchestration.orchestrator
+    contract = Orchestration.contract
+
+    def test_a_run_keeps_its_decisions_evidence_errors_changes_and_budgets(self):
+        orchestrator = self.orchestrator(Script(READ, fix(new="a * b"), DONE, DONE,
+                                                {"tasks": [{"id": "a", "goal": "x"}]}, READ, fix("a * b", "a + b"), DONE))
+        result = orchestrator.start(self.contract(mode="auto"))
+        kept = orchestrator.store.describe(result["run"])
+        self.assertEqual(result["status"], "verified", result)
+        first = kept["attempts"][0]
+        self.assertEqual((first["checks"], first["changes"]), ([{"check": "command:test", "passed": False}], ["calc.py"]))
+        self.assertTrue(any(e.startswith("acceptance_failed") for e in first["errors"]), first["errors"])
+        self.assertEqual([d["decision"] for d in kept["decisions"]], ["continue with plan", "no decomposition", "stop"])
+        self.assertEqual((kept["request"], kept["permissions"]["allow_write"], kept["constraints"]["mode"]),
+                         ("fix add in calc.py", True, "auto"))
+        self.assertGreater(kept["budget"]["replies_used"], 0)
+        self.assertNotIn("holdout", kept["constraints"])
+
+
 class Memory(unittest.TestCase):
     def test_the_record_keeps_changes_and_errors_before_plain_reads(self):
         observations = [{"tool": "files.replace", "args": {"path": "a.py"}}]

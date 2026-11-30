@@ -15,8 +15,8 @@ from pathlib import Path
 from . import __version__, profile, resources
 from . import checks as acceptance
 from . import memory as notebook
-from . import skills
-from .app import assemble, guidance, project_scope
+from . import skills, teaching
+from .app import assemble, governed, guidance, profiles_file, project_scope
 from .checkpoint import Checkpoints
 from .core import Executor, Journal
 from .execution import CommandSet
@@ -68,6 +68,10 @@ def parser():
     mission.add_argument("--holdout", action="append", default=[], help="check the model never sees, run once at the end")
     mission.add_argument("--protect", action="append", default=[], help="path or glob the mission must not change")
     mission.add_argument("--rollback-on-failure", action="store_true")
+    mission.add_argument("--adaptive", action="store_true",
+                         help="fit GPU layers and context to the memory free now, and reconfigure if speed collapses")
+    mission.add_argument("--vram-reserve-mb", type=int, default=1024, help="video memory --adaptive leaves free")
+    mission.add_argument("--profiles", help="measured placement profiles; default: next to the journal")
     mission.add_argument("--skills", action="store_true",
                          help="add the procedures whose triggers the request names; their effect is not yet measured")
     mission.add_argument("--skills-dir", action="append", default=[], help="your own skills folder, outside the workspace")
@@ -95,8 +99,25 @@ def parser():
     resume.add_argument("--accept-changes", action="store_true",
                         help="continue although the workspace changed or a command was interrupted")
     sub.add_parser("runs", help="list recent runs")
+    shown = sub.add_parser("show", help="what a run was asked, allowed, did, decided and proved")
+    shown.add_argument("run")
     listing = sub.add_parser("skills", help="list the skills a mission can load")
     listing.add_argument("--skills-dir", action="append", default=[])
+    export = sub.add_parser("teach-export", help="write a redacted account of a failed run, to show a teacher yourself")
+    export.add_argument("run")
+    export.add_argument("--out", required=True)
+    export.add_argument("--include-diff", action="store_true", help="also include the changes; read the file before sharing")
+    export.add_argument("--i-consent-to-share-this", dest="consent", action="store_true")
+    adopt = sub.add_parser("teach-adopt", help="store a teacher's method as a candidate skill")
+    adopt.add_argument("method")
+    adopt.add_argument("--skills-dir", required=True)
+    adopt.add_argument("--name", required=True)
+    adopt.add_argument("--triggers", required=True)
+    adopt.add_argument("--description", required=True)
+    adopt.add_argument("--origin", required=True, help="the task that motivated it, excluded from its evaluation")
+    promote = sub.add_parser("teach-promote", help="activate a candidate on paired evidence from other tasks")
+    promote.add_argument("skill", help="path of its SKILL.md")
+    promote.add_argument("--results", required=True, help="JSON lines with config without/with")
     remember = sub.add_parser("remember", help="store a note for missions run with --memory")
     remember.add_argument("text")
     remember.add_argument("--kind", choices=list(notebook.KINDS), default="project")
@@ -175,7 +196,7 @@ def act_on_stage(a, stage):
 
 def progress(kind, detail):
     label = {"started": "mission", "step": "tool", "rejected": "rejected reply", "checks_failed": "checks failed",
-             "review": "review", "task": "task"}[kind]
+             "review": "review", "task": "task", "resources": "resources"}[kind]
     print(f"[{label}] {detail}", file=sys.stderr, flush=True)
 
 
@@ -293,6 +314,8 @@ def build_orchestrator(a, journal, root, commands):
     if not 30 <= a.model_timeout <= 3600:
         raise ValueError("--model-timeout must be within 30..3600 seconds")
     model = Ollama(a.model, context=a.context, timeout=a.model_timeout)
+    if getattr(a, "adaptive", False):
+        model = governed(model, a.profiles or profiles_file(journal_path(a.journal)), a.vram_reserve_mb, progress)
     return assemble(model, journal, root, commands, a.context, progress)
 
 
@@ -326,7 +349,9 @@ def run_mission(a, journal):
                             a.think, a.allow_write, a.allow_delete, a.only, a.protect, a.check, a.holdout, a.review,
                             a.rollback_on_failure, stage=stage.id if stage else None, sandbox=sandbox, apply=a.apply,
                             max_seconds=a.max_minutes * 60, max_disk_mb=a.max_disk_mb, guidance=advice)
-        result = build_orchestrator(a, journal, root, commands).start(contract)
+        orchestrator = build_orchestrator(a, journal, root, commands)
+        result = orchestrator.start(contract)
+        result["placement"] = getattr(orchestrator.runner.model, "history", None)
         result["isolation"] = commands.isolation() if commands else None
         result["guidance"] = used
         if stage:
@@ -389,6 +414,16 @@ def dispatch(a):
     if a.command == "plan":
         show(Ollama(a.model).propose(a.request, build_registry(a.workspace).select(a.mods)))
         return 0
+    if a.command == "teach-adopt":
+        method = Path(a.method).read_text(encoding="utf-8-sig")
+        target = teaching.adopt(method, a.skills_dir, a.name, a.triggers, a.description, a.origin, a.workspace)
+        show({"candidate": str(target)})
+        return 0
+    if a.command == "teach-promote":
+        lines = Path(a.results).read_text(encoding="utf-8").splitlines()
+        result = teaching.promote(a.skill, [json.loads(line) for line in lines if line.strip()])
+        show(result)
+        return 0 if result["promote"] else 1
     if a.command == "skills":
         show([{"name": s.name, "version": s.version, "status": s.status, "description": s.description,
                "triggers": s.triggers} for s in skills.discover(a.skills_dir, a.workspace)])
@@ -401,6 +436,19 @@ def dispatch(a):
             return run_mission(a, journal)
         if a.command == "resume":
             return resume_run(a, journal)
+        if a.command == "teach-export":
+            if not a.consent:
+                raise PermissionError("the file is meant to leave this machine: pass --i-consent-to-share-this, "
+                                      "then read it before sharing")
+            record = RunStore(journal.db).describe(a.run)
+            changes = Checkpoints(journal.db).diff(a.run, 6000) if a.include_diff else ""
+            with open(a.out, "x", encoding="utf-8") as file:
+                file.write(teaching.bundle(record, changes))
+            show({"written": a.out, "sent_anywhere": False})
+            return 0
+        if a.command == "show":
+            show(RunStore(journal.db).describe(a.run))
+            return 0
         if a.command == "runs":
             show(RunStore(journal.db).list())
             return 0

@@ -2,7 +2,8 @@
 import os
 from pathlib import Path
 from . import memory as notebook
-from . import resources, skills
+from . import placement, resources, skills
+from .governor import Governor
 from .core import Journal
 from .metrics import Metrics
 from .mission import MissionRunner
@@ -22,6 +23,17 @@ def assemble(model, journal, root, commands=None, context=24576, on_event=None):
     runner = MissionRunner(build_registry(root, commands), journal, model, Workspace(root), commands, on_event,
                            history_budget(context), Metrics(resources.sample))
     return Orchestrator(runner, RunStore(journal.db))
+
+
+def profiles_file(journal_file):
+    return Path(journal_file).resolve().parent / "profiles.json"
+
+
+def governed(client, profiles_path, reserve_mb, on_event=None):
+    """Wrap a client so placement and context follow the machine. Measured profiles come from placement_ab."""
+    if not 0 <= reserve_mb <= 16384:
+        raise ValueError("--vram-reserve-mb must be within 0..16384")
+    return Governor(client, placement.load_profiles(profiles_path), reserve_mb, on_event=on_event)
 
 
 def project_scope(workspace):
