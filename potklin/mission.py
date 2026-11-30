@@ -8,9 +8,10 @@ from dataclasses import dataclass, replace
 from . import checks as acceptance
 from . import tree, verdict
 from .checkpoint import Checkpoints, keyer
-from .context_policy import pack
 from .core import Executor, check_arguments
+from .metrics import Metrics
 from .ollama import ModelReplyError
+from .working import WorkingMemory, ledger
 
 MAX_STEPS = 50
 MAX_STRIKES = 3
@@ -29,7 +30,6 @@ REVIEW = (
 )
 TOOL_ERRORS = (ValueError, PermissionError, OSError, UnicodeError, subprocess.SubprocessError)
 
-LEDGER_LIMIT = 3000
 # These execute without anyone calling them (CI, hooks, interpreter start-up): text planted in a workspace
 # must not be able to talk the model into creating one.
 AUTORUN_FOLDERS = {".circleci", ".devcontainer", ".githooks", ".husky"}
@@ -102,26 +102,6 @@ def size(message):
     return len(json.dumps(message, ensure_ascii=False))
 
 
-def ledger(observations, limit):
-    """What the dropped steps did, from the runtime's own records. Changes and errors outlive plain reads."""
-    lines = []
-    for number, o in enumerate(observations):
-        tool = o.get("tool")
-        if tool is None:
-            continue
-        shown = {k: short(str(v), 60) for k, v in o.get("args", {}).items() if k in ("path", "source", "destination", "query", "name")}
-        weight = 0 if "error" in o or tool in FILE_WRITES or tool == "commands.run" else 1
-        lines.append((weight, number, f"- {tool} {json.dumps(shown, ensure_ascii=False)} -> {o.get('error', 'ok')}"))
-    kept, used = [], 0
-    for weight, number, line in sorted(lines, key=lambda x: (x[0], -x[1])):
-        if used + len(line) <= limit:
-            used += len(line) + 1
-            kept.append((number, line))
-    if not kept:
-        return ""
-    return "Record of earlier steps (kept by the runtime, results omitted):\n" + "\n".join(line for _, line in sorted(kept))
-
-
 def render(observation):
     data = observation.get("data", "")
     if observation.get("truncated"):
@@ -148,7 +128,9 @@ class Carry:
 
 
 class MissionRunner:
-    def __init__(self, registry, journal, model, workspace=None, commands=None, on_event=None, context_budget=CONTEXT_BUDGET):
+    def __init__(self, registry, journal, model, workspace=None, commands=None, on_event=None, context_budget=CONTEXT_BUDGET,
+                 metrics=None):
+        self.metrics = metrics or Metrics()
         self.registry, self.journal, self.model = registry, journal, model
         self.context_budget = context_budget
         self.workspace, self.commands = workspace, commands
@@ -213,7 +195,7 @@ class _Run:
         self.version = 0
         self.writes = 0
         self.failed_calls = set()
-        self.omitted = 0
+        self.memory = WorkingMemory(runner.context_budget, set(FILE_WRITES))
         self.strikes = 0
         self.failed_finish = None
         self.passing = []
@@ -235,7 +217,7 @@ class _Run:
             raise
 
     def attempt(self, max_steps, think, rollback_on_failure):
-        start = time.monotonic()
+        start, measured = time.monotonic(), self.runner.metrics.mark()
         journal = self.runner.journal
         journal.append(self.mission, "mission_started", {"mods": sorted(self.mods), "max_steps": max_steps,
                                                         "checks": [c.label for c in self.checks]})
@@ -289,6 +271,7 @@ class _Run:
                 "checks": final, "holdout": held, "protected_changes": tampered, "changes": changes, "diff": diff,
                 "untracked_changes": untracked, "tracking_note": self.tracking_note, "rollback": rollback,
                 "replies": self.replies, "writes": self.writes,
+                "metrics": {**self.runner.metrics.summary(measured), "compactions": self.memory.compactions},
                 "observations": self.observations, "seconds": time.monotonic() - start}
 
     def measure(self, checks):
@@ -296,7 +279,11 @@ class _Run:
             return []
         if any(c.kind == "command" for c in checks):
             self.runner.journal.append(self.mission, "command_started", {})
-        return acceptance.evaluate(checks, self.runner.workspace, self.runner.commands)
+        started = time.monotonic()
+        try:
+            return acceptance.evaluate(checks, self.runner.workspace, self.runner.commands)
+        finally:
+            self.runner.metrics.verification(time.monotonic() - started)
 
     def evaluate(self, checks):
         """Run checks and remember any existing file that running them altered."""
@@ -384,8 +371,7 @@ class _Run:
         """One model reply. Returns (final status or None, answer or None)."""
         self.replies += 1
         try:
-            reply = self.runner.model.chat(self.messages(), think=think, tools=self.schemas(),
-                                           tokens=8192 if think else 4096 if "files.create" in self.allowed else 1024)
+            reply = self.ask(think)
         except ModelReplyError as error:
             self.reply_error = short(str(error), 500)
             return self.strike({"role": "assistant", "content": ""}, "invalid_action",
@@ -412,6 +398,22 @@ class _Run:
         if not (isinstance(action, dict) and len(action) == 2 and isinstance(action.get("name"), str) and isinstance(arguments, dict)):
             return self.strike(assistant, "invalid_action", "call one of the provided tools, or write a plain-text report"), None
         return self.act(assistant, "user", action["name"], arguments), None
+
+    def ask(self, think):
+        """One timed model call. The record is journaled even when the call fails, so a timeout can be analysed."""
+        kind = "review" if self.review_requested and not self.review_pending else "work"
+        messages, schemas, started = self.messages(), self.schemas(), time.monotonic()
+        reply, problem = None, None
+        try:
+            reply = self.runner.model.chat(messages, think=think, tools=schemas,
+                                           tokens=8192 if think else 4096 if "files.create" in self.allowed else 1024)
+            return reply
+        except BaseException as error:
+            problem = error
+            raise
+        finally:
+            entry = self.runner.metrics.model_call(kind, messages, schemas, time.monotonic() - started, reply, problem)
+            self.runner.journal.append(self.mission, "model_call", entry)
 
     def native(self, content, calls):
         kept = []
@@ -516,47 +518,26 @@ class _Run:
             task += "\nRead-only paths: " + ", ".join(self.protect)
         if self.only:
             task += "\nOnly these paths may be written: " + ", ".join(self.only)
-        budget = self.runner.context_budget
-        # Drop the oldest exchanges once the model's own words would take over half of the budget.
-        while len(self.turns) - self.omitted > 1 and sum(size(a) for a, _ in self.turns[self.omitted:]) > budget // 2:
-            dropped = {index for _, _, index in self.turns[self.omitted][1]}
-            self.seen = {k: v for k, v in self.seen.items() if v not in dropped}
-            self.omitted += 1
-        turns = self.turns[self.omitted:]
         if self.carry is not None and self.carry.notes:
             task += "\n" + self.carry.notes
-        if self.omitted:
-            task += f"\n{self.omitted} earlier steps were omitted to save space; call tools again if you need their results."
-            task += "\n" + ledger(self.observations[:turns[0][1][0][2]], min(LEDGER_LIMIT, budget // 8))
-        messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": task}]
-        results = [render(o) for o in self.observations]
-        first = turns[0][1][0][2] if turns else len(results)
-        room = max(1000, budget - sum(size(a) for a, _ in turns))
-        packed = [None] * first + pack([{"data": text} for text in results[first:]], room)
-        for assistant, entries in turns:
-            messages.append(assistant)
-            for role, tool, index in entries:
-                content = packed[index].get("data", "")
-                if len(content) < len(results[index]):
-                    content += "\n[older result shortened; call the tool again if you need it]"
-                    # Allow that call again, since its result is no longer visible.
-                    self.seen = {k: v for k, v in self.seen.items() if v != index}
-                entry = {"role": role, "content": content}
-                if tool:
-                    entry["tool_name"] = tool
-                messages.append(entry)
-        return messages
+        return self.memory.messages(SYSTEM, task, self.turns, self.observations, render, self.forget)
+
+    def forget(self, index):
+        """A result that left the context may be asked for again."""
+        self.seen = {k: v for k, v in self.seen.items() if v != index}
 
     def file_key(self, path):
         return self.runner.workspace.path(path) if self.runner.workspace else path
 
     def call(self, name, args):
         shown = {k: short(v) if isinstance(v, str) else v for k, v in args.items()}
+        started = time.monotonic()
         try:
             obs = self.invoke(name, dict(args))
             obs["args"] = shown
         except TOOL_ERRORS as e:
             obs = {"tool": name, "args": shown, "error": type(e).__name__, "detail": short(str(e), 300)}
+        self.runner.metrics.tool(name, time.monotonic() - started)
         self.observations.append(obs)
         self.runner.journal.append(self.mission, "step", {"tool": name, "verified": obs.get("verified", False), "error": obs.get("error")})
         self.runner.on_event("step", name + (" -> " + obs["error"] if "error" in obs else ""))

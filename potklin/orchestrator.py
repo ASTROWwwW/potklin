@@ -104,6 +104,24 @@ def failure_report(result):
     return "\n".join(lines)
 
 
+class Timed:
+    """Counts what planning costs."""
+
+    def __init__(self, model, metrics):
+        self.model, self.metrics = model, metrics
+
+    def chat(self, messages, **options):
+        started, reply, problem = time.monotonic(), None, None
+        try:
+            reply = self.model.chat(messages, **options)
+            return reply
+        except BaseException as error:
+            problem = error
+            raise
+        finally:
+            self.metrics.model_call("plan", messages, None, time.monotonic() - started, reply, problem)
+
+
 class Orchestrator:
     def __init__(self, runner, store, planner=None, on_event=None, verifier=None):
         """`verifier` is an objective test written by the developer. It receives the verifying result, whose
@@ -114,6 +132,7 @@ class Orchestrator:
         self.on_event = on_event or runner.on_event
         self.checkpoints = Checkpoints(runner.journal.db)
         self.last = None
+        self.measured = runner.metrics.mark()
 
     def start(self, contract):
         if contract.mode not in MODES:
@@ -350,7 +369,7 @@ class Orchestrator:
     def ask_plan(self, state, request, failure):
         state["steps_used"] += 1
         try:
-            steps, used = make_plan(self.planner, request, self.listing(), failure)
+            steps, used = make_plan(Timed(self.planner, self.runner.metrics), request, self.listing(), failure)
         except PlanError as error:
             self.on_event("rejected", str(error))
             state["steps_used"] += 1
@@ -442,6 +461,7 @@ class Orchestrator:
                 and result["status"] not in verdict.KEEPS_CHANGES):
             result["rollback"] = self.checkpoints.rollback(state["id"])
         self.store.save(state)
+        result["metrics"] = self.runner.metrics.summary(self.measured)
         result.update(run=state["id"], mode=contract["mode"], resumable=interrupted, steps_used=state["steps_used"],
                       stop_reason=state.get("stop_reason"), attempts=list(islice(state["attempts"], 100)),
                       tasks=[{k: t[k] for k in ("id", "goal", "status", "depends")} for t in state["tasks"]])

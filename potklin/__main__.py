@@ -12,13 +12,14 @@ import sqlite3
 import subprocess
 from dataclasses import asdict
 from pathlib import Path
-from . import __version__, profile
+from . import __version__, profile, resources
 from . import checks as acceptance
 from .checkpoint import Checkpoints
 from .core import Executor, Journal
 from .execution import CommandSet
 from .isolation import DockerSandbox
 from .manifests import MANIFESTS
+from .metrics import Metrics
 from .mission import MissionRunner
 from .mods import Workspace, build_registry
 from .ollama import Ollama
@@ -254,7 +255,8 @@ def build_orchestrator(a, journal, root, commands):
     if not 30 <= a.model_timeout <= 3600:
         raise ValueError("--model-timeout must be within 30..3600 seconds")
     model = Ollama(a.model, context=a.context, timeout=a.model_timeout)
-    runner = MissionRunner(build_registry(root, commands), journal, model, Workspace(root), commands, progress, budget)
+    runner = MissionRunner(build_registry(root, commands), journal, model, Workspace(root), commands, progress, budget,
+                           Metrics(resources.sample))
     return Orchestrator(runner, RunStore(journal.db))
 
 
@@ -332,7 +334,8 @@ def dispatch(a):
         return 0
     if a.command == "doctor":
         models = Ollama(a.model, timeout=10).models()
-        show({"ollama": "reachable", "model": a.model, "model_installed": a.model in models, "installed": models})
+        show({"ollama": "reachable", "model": a.model, "model_installed": a.model in models, "installed": models,
+              "benchmark": resources.preflight(Ollama(a.model, timeout=10).vram_held())})
         return 0 if a.model in models else 1
     if a.command == "tools":
         show(list(build_registry(a.workspace).select(set(ALL_MODS))))
