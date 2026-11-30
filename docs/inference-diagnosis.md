@@ -81,11 +81,25 @@ The same sandboxed mission on the same busy machine:
 
 One mission each, not interleaved: the placement table is the controlled comparison, this shows the mechanism working
 on the real engine. 43 of the 150 s were two model loads, 22 s of them caused by growing the context from 8K to 16K;
-the manager now starts at 16K (not re-measured). Lowest free commit memory was 2.2 GiB.
+the manager now starts at 16K, re-measured below. Lowest free commit memory was 2.2 GiB.
 
 **The `verified` result was wrong.** A hidden oracle found that the delivered function accepts `-1s`, which its
 docstring forbids. The visible test passed and the review pass missed it. Faster inference does not make a proof
 stronger; only holdouts and better checks do.
+
+## Starting at 16K, re-measured
+
+Same protocol as the placement table, context 16384, `num_gpu=20`, two rounds: 27.24 and 31.05 t/s (loads 19 and
+35 s). At 24576 earlier the same evening: 33.18 and 33.54. The two campaigns were not interleaved with each other, so
+the difference is not attributed to the context size, and the 24576 profile's speed is not a promise at 16384.
+
+The same mission with the manager starting at 16K loaded the model **once** (21.6 s) instead of twice (43.3 s). It
+took 170.7 s against 150 s: the model took another path, with replies of 1004 and 1336 tokens, so the two wall times
+do not compare. **Free commit memory fell to 0.1 GiB** during this run while Windows was growing the page file. The
+manager only checks commit memory before a load; running that close to the limit remains a risk.
+
+The result was `verified` again and **wrong in the same way**: a different implementation that also accepts `-1s`.
+Two runs out of two, with the visible test passing and the review pass on.
 
 ## Still open
 

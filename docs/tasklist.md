@@ -62,7 +62,7 @@ A scripted-model test proves what the runtime does, not that a real model does b
 - Sandboxed mission, automatic placement: `failed`, reply timeout (300 s limit) after the check had passed; nothing
   was brought back. Instrumented repeat: decode about 3.5 t/s; stopped once the cause was measurable.
 - Same mission with `--adaptive`: `verified`, applied, 150 s. **A hidden oracle rejected the result** (`-1s`
-  accepted): a false proof, with the review pass on.
+  accepted): a false proof, with the review pass on. A rerun with a 16K starting context did the same.
 - Placement campaigns: see [inference diagnosis](inference-diagnosis.md).
 - Streamed tool calls work with the real server.
 
