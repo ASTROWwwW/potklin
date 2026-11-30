@@ -147,9 +147,18 @@ memory, shared GPU memory and pages read back from disk. Two readings in a row b
 takes three better ones to leave it. At the critical level (`--min-commit-gb`, default 1.5, `--min-ram-gb`, default 2)
 the reply in progress is dropped, a running command is killed, and before the next request the model loaded by
 `--adaptive` is released and the mission waits up to 60 s. If memory stays low, or turns critical a third time, the
-mission is `suspended`: nothing is judged, and `potklin resume` continues it. A reply can only be dropped between
-chunks; while the engine is silent, the request timeout applies. Without `--adaptive`, the engine keeps the model
-loaded. `result.memory_watch` reports the extremes and level changes.
+mission is `suspended`: nothing is judged, and `potklin resume` continues it. A shortage met while criteria or a plan
+are being written suspends the same way, and the replay of an isolated result stays under the watch.
+`result.memory_watch` reports the extremes, level changes and failed readings.
+
+**Limits.** A reply can only be dropped between chunks: nothing interrupts a model load or the reading of a prompt,
+which is when memory rises; the request timeout applies there. Without `--adaptive`, the engine keeps the model
+loaded. The watch has never been triggered by a real shortage.
+
+The campaign benches (`coverage_eval`, `agent_eval`, `compare_engines`, `placement_ab`) use the same watch: they
+refuse to start under any memory pressure, stop with exit code 3 and the reason, and keep the rows already written.
+`compare_engines` also watches from the parent process and kills a running cell, since the 1.0.0rc2 checkout has no
+watch. The other probe scripts are not covered.
 
 ## Large projects
 

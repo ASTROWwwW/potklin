@@ -16,8 +16,11 @@ import time
 from pathlib import Path
 from statistics import median
 from potklin import resources
+from potklin.execution import kill_tree
 from potklin.ollama import Ollama
+from potklin.watchdog import ResourceSuspend
 from scripts.agent_eval import SUITES, TASKS
+from scripts.bench_watch import STOPPED, watching
 
 HERE = Path(__file__).resolve().parents[1]
 MODES = ("standard", "auto", "deep")
@@ -51,23 +54,43 @@ def readiness(model):
     return resources.preflight(model.vram_held())
 
 
-def run_cell(config, task, variant, args):
-    label, root, extra = config
+def cell_command(config, task, variant, args):
+    label, _, extra = config
     argv = [sys.executable, "-m", "scripts.agent_eval", "--model", args.model, "--tasks", task, "--variants",
             str(variant), "--steps", str(args.steps), "--context", str(args.context), "--guarded", "--review",
             "--min-pass", "0", *extra]
     if label != "rc2" and args.allow_busy:
         argv.append("--allow-busy")
+    return argv
+
+
+def run_cell(config, task, variant, args, watch=None):
+    """The memory watch is held here too: the 1.0.0rc2 checkout run as a child has none of its own."""
+    label, root, _ = config
     started = time.monotonic()
+    process = subprocess.Popen(cell_command(config, task, variant, args), cwd=root, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                               start_new_session=sys.platform != "win32")
     try:
-        run = subprocess.run(argv, cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=args.cell_timeout)
-    except subprocess.TimeoutExpired:
-        return {"task": task, "variant": variant, "status": "cell_timeout", "verified": False, "oracle": False,
-                "false_proof": False, "seconds": round(time.monotonic() - started, 1)}
-    for line in run.stdout.splitlines():
+        while True:
+            try:
+                output, errors = process.communicate(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                reason = watch.dog.critical() if watch else None
+                if reason:
+                    raise ResourceSuspend(f"cell {label} {task} stopped: {reason}")
+                if time.monotonic() - started > args.cell_timeout:
+                    return {"task": task, "variant": variant, "status": "cell_timeout", "verified": False,
+                            "oracle": False, "false_proof": False, "seconds": round(time.monotonic() - started, 1)}
+    finally:
+        if process.poll() is None:
+            kill_tree(process)
+            process.communicate()
+    for line in output.splitlines():
         if line.startswith("{") and '"task"' in line:
             return json.loads(line)
-    raise RuntimeError(f"{label} {task}: no result row (exit {run.returncode}): {run.stderr[-800:]}")
+    raise RuntimeError(f"{label} {task}: no result row (exit {process.returncode}): {errors[-800:]}")
 
 
 def summarise(rows):
@@ -127,26 +150,39 @@ def main():
                 "context": args.context, "revisions": {label: revision(root) for label, root, _ in configs},
                 "platform": platform.platform(), "start": resources.sample(2), "time": time.time()}
     rows, turn = [], 0
-    with open(args.out, "a", encoding="utf-8") as out:
-        print(json.dumps(manifest), file=out, flush=True)
-        for variant in args.variants:
-            for task in args.tasks or SUITES[args.suite]:
-                for config in rotated(configs, turn):
-                    before = readiness(model)
-                    if not before["ready"] and not args.allow_busy:
-                        print(json.dumps({"stopped": "machine not ready", "reasons": before["reasons"]}))
-                        print(json.dumps(summarise(rows), indent=1))
-                        return 3
-                    row = run_cell(config, task, variant, args)
-                    after = readiness(model)
-                    row.update(config=config[0], valid=before["ready"] and after["ready"],
-                               environment={"before": before["sample"], "after": after["sample"],
-                                            "reasons": before["reasons"] + after["reasons"]})
-                    rows.append(row)
-                    print(json.dumps(row, ensure_ascii=False), file=out, flush=True)
-                    print(json.dumps({k: row.get(k) for k in ("config", "task", "variant", "oracle", "verified",
-                                                              "seconds", "valid")}), flush=True)
-                turn += 1
+    try:
+        with open(args.out, "a", encoding="utf-8") as out, watching() as watch:
+            watch.admit()
+            print(json.dumps(manifest), file=out, flush=True)
+            for variant in args.variants:
+                for task in args.tasks or SUITES[args.suite]:
+                    for config in rotated(configs, turn):
+                        watch.between(model.unload)
+                        before = readiness(model)
+                        if not before["ready"] and not args.allow_busy:
+                            print(json.dumps({"stopped": "machine not ready", "reasons": before["reasons"]}))
+                            print(json.dumps(summarise(rows), indent=1))
+                            return STOPPED
+                        row = run_cell(config, task, variant, args, watch)
+                        after = readiness(model)
+                        row.update(config=config[0], valid=before["ready"] and after["ready"],
+                                   environment={"before": before["sample"], "after": after["sample"],
+                                                "reasons": before["reasons"] + after["reasons"]})
+                        rows.append(row)
+                        print(json.dumps(row, ensure_ascii=False), file=out, flush=True)
+                        print(json.dumps({k: row.get(k) for k in ("config", "task", "variant", "oracle", "verified",
+                                                                  "seconds", "valid")}), flush=True)
+                    turn += 1
+    except ResourceSuspend as error:
+        print(json.dumps({"stopped": str(error)}))
+        print(json.dumps(summarise(rows), indent=1))
+        if turn or rows:
+            try:
+                # A killed cell leaves its model in the engine.
+                model.unload()
+            except (OSError, RuntimeError):
+                pass
+        return STOPPED
     print(json.dumps(summarise(rows), indent=1))
     return 0
 

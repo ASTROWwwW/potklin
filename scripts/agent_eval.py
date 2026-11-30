@@ -19,8 +19,10 @@ from potklin.execution import CommandSet
 from potklin.mission import MissionRunner
 from potklin.mods import Workspace, build_registry
 from potklin.ollama import Ollama
+from potklin.watchdog import ResourceSuspend
 from scripts.agent_eval_fresh import FRESH
 from scripts.agent_eval_heldout import HELDOUT
+from scripts.bench_watch import STOPPED, watching
 
 
 def bugfix(variant):
@@ -178,7 +180,7 @@ def grade(task, root, workdir):
     return run_python(root, str(oracle_file)).returncode == 0
 
 
-def run_one(name, variant, model, args, workdir):
+def run_one(name, variant, model, args, workdir, watch=None):
     root = Path(workdir, "workspace")
     root.mkdir()
     task = TASKS[name](variant)
@@ -198,14 +200,17 @@ def run_one(name, variant, model, args, workdir):
                     Memory(journal.db).add("evaluation notes", note, "project", project_scope(root))
             advice, _ = guidance(journal, root, task["request"], mods, [] if getattr(args, "skills", False) else None,
                                  bool(getattr(args, "memory_notes", None)))
-            orchestrator = assemble(model, journal, root, commands, context)
+            orchestrator = assemble(model, journal, root, commands, context,
+                                    watchdog=watch.dog if watch else None)
             result = orchestrator.start(Contract(
                 task["request"], mods, args.mode, args.steps, args.think, allow_write=True, only=list(only),
                 protect=list(task["protect"]), checks=["command:test"], review=getattr(args, "review", False),
                 guidance=advice, coverage=getattr(args, "coverage", False)))
         else:
+            if watch:
+                commands.abort = watch.dog.critical
             runner = MissionRunner(build_registry(root, commands), journal, model, Workspace(root), commands,
-                                   context_budget=(context - 6000) * 2)
+                                   context_budget=(context - 6000) * 2, watchdog=watch.dog if watch else None)
             result = runner.run(task["request"], {"filesystem", "coding", "commands"}, args.steps, args.think,
                                 allow_write=True, checks=["command:test"], protect=task["protect"], only=only,
                                 review=getattr(args, "review", False))
@@ -255,17 +260,27 @@ def main():
     if not ready["ready"] and not args.allow_busy:
         print(json.dumps({"stopped": "machine not ready; timings would mean nothing", "reasons": ready["reasons"]}))
         return 3
-    rows = []
-    for variant in args.variants:
-        for name in args.tasks:
-            with tempfile.TemporaryDirectory() as workdir:
-                rows.append(run_one(name, variant, model, args, workdir))
-            print(json.dumps(rows[-1], ensure_ascii=False), flush=True)
+    rows, stopped = [], None
+    try:
+        with watching() as watch:
+            watch.admit()
+            watch.guard(model)
+            for variant in args.variants:
+                for name in args.tasks:
+                    watch.between(model.unload)
+                    with tempfile.TemporaryDirectory() as workdir:
+                        rows.append(run_one(name, variant, model, args, workdir, watch))
+                    print(json.dumps(rows[-1], ensure_ascii=False), flush=True)
+    except ResourceSuspend as error:
+        stopped = str(error)
+        print(json.dumps({"stopped": stopped}), flush=True)
+    if not rows:
+        return STOPPED if stopped else 0
     passed = sum(r["oracle"] for r in rows)
     false_proofs = sum(r["false_proof"] for r in rows)
     print(json.dumps({"summary": "agent_eval", "ready_at_start": ready["ready"], "mode": args.mode, "suite": args.suite, "model": args.model, "think": args.think, "guarded": args.guarded, "review": args.review, "passed": passed, "total": len(rows),
                       "false_proofs": false_proofs, "median_seconds": sorted(r["seconds"] for r in rows)[len(rows) // 2]}))
-    return int(passed < args.min_pass * len(rows))
+    return STOPPED if stopped else int(passed < args.min_pass * len(rows))
 
 
 if __name__ == "__main__":

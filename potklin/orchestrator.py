@@ -21,6 +21,7 @@ from .limits import Limits
 from .mission import TEST_ARTIFACTS, Carry
 from .working import as_data
 from .planner import PlanError, make_plan
+from .watchdog import ResourceSuspend
 
 # steps: default model replies for the whole run; repairs: extra attempts after a failed verification.
 MODES = {"fast": {"steps": 8, "think": False, "plan": "never", "repairs": 0},
@@ -391,6 +392,10 @@ class Orchestrator:
         self.bound(True)
         try:
             self.advance(state)
+        except ResourceSuspend as error:
+            # Raised between attempts, while criteria or a plan were being written: the same phase runs again later.
+            self.suspend(state, error)
+            self.clock(state)
         except BaseException:
             # Time spent before an interruption counts against the ceiling after a resume.
             self.clock(state)
@@ -399,6 +404,17 @@ class Orchestrator:
         finally:
             self.bound(False)
         return self.report(state)
+
+    def suspend(self, state, error):
+        contract = state["contract"]
+        result = verdict.decide("suspended", bool(contract["checks"]), [], [], [], [], "not_requested",
+                                state["integrity"], False, bool(contract["holdout"]))
+        self.last = {"mission": state["id"], **result, "answer": None, "error": str(error)[:500], "checks": [],
+                     "holdout": [], "protected_changes": [], "changes": self.checkpoints.paths(state["id"]), "diff": "",
+                     "untracked_changes": None, "tracking_note": None, "rollback": None, "replies": 0,
+                     "writes": state["writes"], "limit": None, "observations": [], "seconds": 0.0}
+        state.update(status="interrupted", outcome="suspended")
+        self.decide(state, state["phase"], "suspend", error)
 
     def advance(self, state):
         mode = MODES[state["contract"]["mode"]]
@@ -423,7 +439,10 @@ class Orchestrator:
             self.consult(result)
         if state["contract"].get("coverage") and result["status"] in {"verified", "partially_verified"}:
             # Final, like a holdout: a retry after seeing which hidden case failed would leak it.
-            self.cover(state, result)
+            try:
+                self.cover(state, result)
+            except ResourceSuspend as error:
+                result.update(status="suspended", outcome="blocked", verified=False, error=str(error)[:500])
         self.last = result
         if result["status"] in INTERRUPTING:
             # The model or a tool went down, or memory ran short: nothing was decided, the phase can run again.
@@ -463,6 +482,19 @@ class Orchestrator:
         runner.limits, runner.abort, runner.tail = self.limits, commands.abort, COVERAGE_OUTPUT
         return runner.run("coverage")["output"]
 
+    def run_criteria(self, state, cases):
+        """(results, the files the run created or changed, as text)."""
+        if cases:
+            self.runner.journal.append(state["id"], "command_started", {})
+        before = self.snapshot()
+        results = coverage.execute(cases, self.run_python)
+        after = self.snapshot() if before is not None else None
+        if after is None:
+            return results, "they could not be tracked" if cases else ""
+        effects = tree.changes(before, after)
+        touched = sorted(set(effects["created"] + effects["modified"] + effects["deleted"]) - TEST_ARTIFACTS)
+        return results, ", ".join(touched)[:300]
+
     def write_criteria(self, state):
         """Before the agent does anything. Kept with the run, outside the workspace: the agent cannot reach it."""
         found = self.documented(state["contract"])
@@ -474,8 +506,11 @@ class Orchestrator:
             return
         criteria = coverage.generate(Timed(self.planner, self.runner.metrics, "specify"), found, wanted)
         state["steps_used"] += criteria["model_calls"]
-        criteria, baseline = coverage.drop_shape_conflicts(
-            criteria, coverage.execute(criteria["cases"], self.run_python))
+        results, touched = self.run_criteria(state, criteria["cases"])
+        if touched:
+            state["integrity"].append("the first run of the criteria created or changed files: " + touched)
+        state["fingerprint"] = self.snapshot()
+        criteria, baseline = coverage.drop_shape_conflicts(criteria, results)
         criteria["baseline"] = baseline
         state["criteria"] = criteria
         self.decide(state, "baseline", f"{len(criteria['cases'])} independent cases for {len(wanted)} requirements",
@@ -485,13 +520,19 @@ class Orchestrator:
     def cover(self, state, result):
         """Run the criteria on what the mission produced. They can only lower the verdict."""
         criteria = state["criteria"]
+        status, touched = result["status"], ""
         if criteria["cases"]:
-            results = coverage.execute(criteria["cases"], self.run_python)
+            results, touched = self.run_criteria(state, criteria["cases"])
             found = coverage.report(criteria, results, criteria["baseline"])
         else:
             found = coverage.report(criteria, [])
         result["verdict"]["coverage"] = found
-        status = result["status"]
+        if touched:
+            issue = "running the criteria created or changed files, after the work was verified: " + touched
+            state["integrity"].append(issue)
+            result["verdict"]["integrity"] = result["verdict"]["integrity"] + [issue]
+            if status == "verified":
+                status = "partially_verified"
         if found["status"] == "failed":
             status = "requirements_failed"
         elif found["status"] != "passed" and status == "verified":

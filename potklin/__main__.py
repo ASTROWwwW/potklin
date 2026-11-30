@@ -319,17 +319,28 @@ def memory_command(a, journal):
     return 0
 
 
-def watched(orchestrator, run):
-    """Watch memory for the whole of the run, and give the model's memory back at its end."""
+def watched(orchestrator, run, finish=None):
+    """Watch memory for the whole of the mission, `finish` included. The model's memory is given back as soon as
+    it is no longer needed. `finish(result, commands_for_watch)` receives a way to put new commands under the watch."""
     watchdog = orchestrator.runner.watchdog
+
+    def under_watch(commands):
+        if watchdog is not None and commands is not None:
+            commands.abort = watchdog.critical
+        return commands
+
     if watchdog is not None:
         watchdog.start()
     try:
-        result = run()
+        try:
+            result = run()
+        finally:
+            release_model(orchestrator.runner.model)
+        if finish is not None:
+            finish(result, under_watch)
     finally:
         if watchdog is not None:
             watchdog.stop()
-        release_model(orchestrator.runner.model)
     result["memory_watch"] = watchdog.summary() if watchdog is not None else None
     return result
 
@@ -391,12 +402,16 @@ def run_mission(a, journal):
                             max_seconds=a.max_minutes * 60, max_disk_mb=a.max_disk_mb, guidance=advice,
                             coverage=a.coverage)
         orchestrator = build_orchestrator(a, journal, root, commands)
-        result = watched(orchestrator, lambda: orchestrator.start(contract))
+
+        def finish(result, under_watch):
+            result["isolation"] = commands.isolation() if commands else None
+            if stage:
+                finish_stage(stage, result, a.apply, contract,
+                             lambda place: under_watch(load_commands(a, declared, place)))
+
+        result = watched(orchestrator, lambda: orchestrator.start(contract), finish)
         result["placement"] = getattr(orchestrator.runner.model, "history", None)
-        result["isolation"] = commands.isolation() if commands else None
         result["guidance"] = used
-        if stage:
-            finish_stage(stage, result, a.apply, contract, lambda place: load_commands(a, declared, place))
         if a.memory and result["verified"]:
             # Only what the runtime observed about a proven run; nothing the model said.
             try:
@@ -433,11 +448,14 @@ def resume_run(a, journal):
         # Created clean by this run: whatever a command added since never came from the workspace.
         commands.sandbox.checked.add(stage.tree)
     orchestrator = build_orchestrator(a, journal, root, commands)
-    result = watched(orchestrator, lambda: orchestrator.resume(a.run, vars(a), a.accept_changes))
-    result["isolation"] = commands.isolation() if commands else None
-    if stage:
-        finish_stage(stage, result, contract["apply"], Contract(**contract),
-                     lambda place: load_commands(a, declared, place))
+
+    def finish(result, under_watch):
+        result["isolation"] = commands.isolation() if commands else None
+        if stage:
+            finish_stage(stage, result, contract["apply"], Contract(**contract),
+                         lambda place: under_watch(load_commands(a, declared, place)))
+
+    result = watched(orchestrator, lambda: orchestrator.resume(a.run, vars(a), a.accept_changes), finish)
     return conclude(result)
 
 

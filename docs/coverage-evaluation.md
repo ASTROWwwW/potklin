@@ -53,4 +53,28 @@ does the work, so they can share a blind spot.
 
 **Not measured.** The re-run on the in-sample tasks and on the motivating case was stopped by the host when the
 system ran critically low on memory while the session was idle. The cause of the shortage was not established. The
-bench scripts do not use the memory watch that missions use.
+benches did not use the memory watch then; they do now.
+
+## Changes after this measurement
+
+**The table above measures commit `4c4d26b`, not the current code, and was not re-run.** A later review by the same
+author changed the screening:
+
+- A derived closed-input case now leaves out damage that may be legitimate: a sign or outer blanks the docstring or an
+  accepted example allows, and the repetition of a plain number or word. The confirmation call is now shown the
+  derived cases too and drops one when it finds that the damaged input returns a value.
+- A generator is judged by what it yields. Functions with a required keyword-only argument are not judged.
+
+These can change both false rejections and detection.
+
+## The motivating false proof, without a model
+
+The delivered `parse_duration` passes each part to `int()`, which accepts signs, surrounding whitespace,
+underscores and non-ASCII digits. Its docstring says "Raise ValueError for an empty string or anything else". A
+reference written from that sentence disagrees with the delivered code on 236 of 16115 inputs. In every one of them
+the reference expects `ValueError`, the code returns a number, and the input holds such a character: **the code is
+wrong, not the test**. A copy that accepts only ASCII digits disagrees on none.
+
+With the current derived cases and two accepted examples written by hand, the delivered code fails 6 of 10 and the
+corrected copy none. This shows the property still separates these two versions; it says nothing about the examples
+a model would write.

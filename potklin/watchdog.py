@@ -60,11 +60,13 @@ def full_sample(counters):
 class Watchdog:
     def __init__(self, thresholds=None, interval=5.0, sample=None, on_event=None):
         self.thresholds, self.interval = thresholds or Thresholds(), interval
-        self.counters = None if sample else Counters()
+        self.own_counters = sample is None
+        self.counters = Counters() if self.own_counters else None
         self.sample = sample or (lambda: full_sample(self.counters))
         self.on_event = on_event or (lambda *a: None)
         self.level, self.reasons = "ok", []
         self.readings = 0
+        self.failed_readings, self.last_error = 0, None
         self.relieved = 0
         self.extremes = {}
         self.events = []
@@ -117,7 +119,11 @@ class Watchdog:
                 raise ResourceSuspend(f"memory turned critical again after freeing it {RELIEFS} times: "
                                       + (self.critical() or ""))
             self.relieved += 1
-            relieve()
+            try:
+                relieve()
+            except (OSError, RuntimeError):
+                # Freeing failed: memory may still come back, and if not the run suspends below.
+                pass
         deadline = time.monotonic() + wait
         pause = pause or (lambda: time.sleep(min(self.interval, 1.0)))
         while time.monotonic() < deadline:
@@ -128,16 +134,24 @@ class Watchdog:
                 return
         raise ResourceSuspend("memory stayed critical: " + (self.critical() or "") + "; free memory, then resume")
 
+    def try_observe(self):
+        try:
+            self.observe()
+        except Exception as error:
+            # A watch that dies leaves its last level frozen: whatever one sensor raises, keep reading.
+            self.failed_readings += 1
+            self.last_error = f"{type(error).__name__}: {error}"[:200]
+
     def run(self):
         while not self.stopping.wait(self.interval):
-            try:
-                self.observe()
-            except (OSError, ValueError, RuntimeError):
-                continue
+            self.try_observe()
 
     def start(self):
         if self.thread is None:
-            self.observe()
+            self.stopping.clear()
+            if self.own_counters and self.counters is None:
+                self.counters = Counters()
+            self.try_observe()
             self.thread = threading.Thread(target=self.run, daemon=True)
             self.thread.start()
         return self
@@ -149,8 +163,10 @@ class Watchdog:
             self.thread = None
         if self.counters is not None:
             self.counters.close()
+            self.counters = None
 
     def summary(self):
         with self.lock:
-            return {"readings": self.readings, "level": self.level, "extremes": dict(self.extremes),
+            return {"readings": self.readings, "failed_readings": self.failed_readings, "last_error": self.last_error,
+                    "level": self.level, "extremes": dict(self.extremes),
                     "events": self.events[-50:]}

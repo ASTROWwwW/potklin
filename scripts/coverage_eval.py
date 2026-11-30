@@ -16,9 +16,11 @@ from potklin import coverage
 from potklin.app import governed
 from potklin.mods import Workspace
 from potklin.ollama import Ollama
+from potklin.watchdog import ResourceSuspend
 from scripts.agent_eval import TASKS, prepare, solve
 from scripts.agent_eval_fresh import FRESH
 from scripts.agent_eval_heldout import HELDOUT
+from scripts.bench_watch import STOPPED, watching
 from scripts.coverage_unseen import UNSEEN
 
 
@@ -77,28 +79,39 @@ def main():
     model = governed(client, args.profiles, 1024) if args.profiles else client
     builders = {f.__name__: f for f in UNSEEN} if args.set == "unseen" else TASKS
     names = args.tasks or list(builders if args.set == "unseen" else [f.__name__ for f in (*HELDOUT, *FRESH)])
-    rows = []
+    rows, stopped = [], None
+    release = getattr(model, "release", None)
     try:
-        for name in names:
-            with tempfile.TemporaryDirectory() as workdir:
-                try:
-                    row = evaluate(name, builders[name](args.variant), model, workdir)
-                except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
-                    row = {"task": name, "error": f"{type(error).__name__}: {error}"[:300]}
-            rows.append(row)
-            with open(args.out, "a", encoding="utf-8") as out:
-                print(json.dumps(row), file=out)
-            print(json.dumps({k: row.get(k) for k in ("task", "requirements", "cases", "reference", "reference_failed",
-                                                      "broken", "broken_failed", "skipped", "error")}), flush=True)
+        with watching() as watch:
+            watch.admit()
+            watch.guard(client)
+            for name in names:
+                watch.between(release)
+                with tempfile.TemporaryDirectory() as workdir:
+                    try:
+                        row = evaluate(name, builders[name](args.variant), model, workdir)
+                    except ResourceSuspend:
+                        raise
+                    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+                        row = {"task": name, "error": f"{type(error).__name__}: {error}"[:300]}
+                rows.append(row)
+                with open(args.out, "a", encoding="utf-8") as out:
+                    print(json.dumps(row), file=out)
+                print(json.dumps({k: row.get(k) for k in ("task", "requirements", "cases", "reference",
+                                                          "reference_failed", "broken", "broken_failed", "skipped",
+                                                          "error")}), flush=True)
+    except ResourceSuspend as error:
+        stopped = str(error)
     finally:
-        if hasattr(model, "release"):
-            model.release()
+        # A bench refused at the start loaded nothing: release only what a run may hold.
+        if release is not None and rows:
+            release()
     judged = [r for r in rows if r.get("reference") not in (None, "not_assessed")]
-    print(json.dumps({"summary": "coverage_eval", "tasks": len(rows), "judged": len(judged),
+    print(json.dumps({"summary": "coverage_eval", "stopped": stopped, "tasks": len(rows), "judged": len(judged),
                       "reference_rejected": sum(r["reference"] == "failed" for r in judged),
                       "broken_detected": sum(r["broken"] == "failed" for r in judged),
                       "reference_fully_covered": sum(r["reference"] == "passed" for r in judged)}))
-    return 0
+    return STOPPED if stopped else 0
 
 
 if __name__ == "__main__":

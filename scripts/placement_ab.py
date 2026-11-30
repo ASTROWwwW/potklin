@@ -14,6 +14,8 @@ from pathlib import Path
 from statistics import median
 from potklin import placement, resources
 from potklin.ollama import Ollama
+from potklin.watchdog import ResourceSuspend
+from scripts.bench_watch import STOPPED, watching
 
 PROMPT = "Write a technical explanation of why regression tests matter. Use at least 300 words, no code."
 PROBE = Path(__file__).with_name("windows_gpu_probe.ps1")
@@ -83,8 +85,13 @@ def main():
     args = parser.parse_args()
     placements = parse_placements(args.placements)
     digest = {m["name"]: m.get("digest") for m in Ollama(args.model, timeout=30).request("/api/tags")["models"]}
-    rows = []
-    with open(args.out, "a", encoding="utf-8") as out:
+    rows, stopped, client = [], None, None
+    with open(args.out, "a", encoding="utf-8") as out, watching() as watch:
+        try:
+            watch.admit()
+        except ResourceSuspend as error:
+            print(json.dumps({"stopped": str(error)}))
+            return STOPPED
         header = {"manifest": True, "model": args.model, "digest": digest.get(args.model), "context": args.context,
                   "threads": args.threads, "tokens": args.tokens, "placements": [label(p) for p in placements],
                   "machine": resources.sample(cpu_seconds=2), "time": time.time()}
@@ -94,6 +101,12 @@ def main():
                 client = Ollama(args.model, context=args.context, threads=args.threads, timeout=900,
                                 options={} if layers is None else {"num_gpu": layers})
                 client.unload()
+                try:
+                    watch.between()
+                except ResourceSuspend as error:
+                    stopped = str(error)
+                    break
+                watch.guard(client)
                 before = resources.sample(cpu_seconds=2)
                 row = {"placement": label(layers), "round": round_number, "before": before}
                 try:
@@ -101,6 +114,9 @@ def main():
                     row["timed"] = call(client, args.tokens, f"timed {round_number} {layers}")
                     row["probed"], samples = probed_call(client, args.tokens, f"probe {round_number} {layers}")
                     row["during"] = figures(samples)
+                except ResourceSuspend as error:
+                    stopped = str(error)
+                    break
                 except (RuntimeError, ValueError, OSError) as error:
                     row["error"] = f"{type(error).__name__}: {error}"[:300]
                 rows.append(row)
@@ -109,7 +125,14 @@ def main():
                                   "decode_tps": row.get("timed", {}).get("decode_tps"),
                                   "load_s": row.get("load", {}).get("load_s"), "during": row.get("during"),
                                   "error": row.get("error")}), flush=True)
-        client.unload()
+            if stopped:
+                break
+        if client is not None:
+            client.unload()
+    if stopped:
+        # A partial campaign saves no profile: its medians would rest on fewer rounds than asked.
+        print(json.dumps({"stopped": stopped}))
+        return STOPPED
     summary = {label(p): [r["timed"]["decode_tps"] for r in rows if r["placement"] == label(p) and "timed" in r]
                for p in placements}
     if args.save_profiles:
