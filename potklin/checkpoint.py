@@ -106,6 +106,10 @@ class Checkpoints:
     def known(self, mission):
         return self.db.execute("SELECT 1 FROM checkpoints WHERE mission=? LIMIT 1", (mission,)).fetchone() is not None
 
+    def written(self, mission):
+        """Every path a file tool of the mission recorded, whether or not it still differs."""
+        return [path for (path,) in self.db.execute("SELECT DISTINCT path FROM checkpoints WHERE mission=?", (mission,))]
+
     def paths(self, mission):
         """Files whose content now differs from what it was before the mission."""
         return sorted(item["path"] for item in self._pending(mission)[1] if item["current"] != item["original"])

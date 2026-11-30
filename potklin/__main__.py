@@ -134,7 +134,7 @@ def run_mission(a, journal):
     show(result)
     if result["verified"]:
         return 0
-    if result["status"] == "failed":
+    if result["status"] in {"failed", "checkpoint_failed"}:
         return 2
     # Without checks there is nothing to fail: finishing is the best available outcome.
     return 0 if result["status"] == "model_finished_unverified" else 1

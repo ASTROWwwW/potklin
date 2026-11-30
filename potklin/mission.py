@@ -5,7 +5,8 @@ import time
 import uuid
 from dataclasses import replace
 from . import checks as acceptance
-from .checkpoint import Checkpoints
+from . import tree, verdict
+from .checkpoint import Checkpoints, keyer
 from .context_policy import pack
 from .core import Executor, check_arguments
 from .ollama import ModelReplyError
@@ -110,7 +111,7 @@ class MissionRunner:
             allowed["commands.run"] = replace(allowed["commands.run"], description=COMMAND_DESCRIPTION + ", ".join(visible))
         run = _Run(self, uuid.uuid4().hex, request, set(mods), allowed, checks, tuple(protect), guarded, tuple(only))
         run.holdout, run.visible_commands = holdout, visible
-        run.review_pending = review
+        run.review_pending = run.review_requested = review
         return run.execute(max_steps, think, rollback_on_failure)
 
 
@@ -136,7 +137,10 @@ class _Run:
         self.passing = []
         self.reply_error = None
         self.replayed = set()
-        self.review_pending = False
+        self.review_pending = self.review_requested = False
+        self.review_done = False
+        self.verification_effects = set()
+        self.tracking_note = None
 
     def execute(self, max_steps, think, rollback_on_failure):
         try:
@@ -152,9 +156,10 @@ class _Run:
         journal.append(self.mission, "mission_started", {"mods": sorted(self.mods), "max_steps": max_steps,
                                                         "checks": [c.label for c in self.checks]})
         self.runner.on_event("started", self.mission)
-        status, answer, error, final, baseline = "budget_exhausted", None, None, [], []
+        status, answer, error, final, baseline, started = "budget_exhausted", None, None, [], [], None
         try:
-            baseline = self.evaluate()
+            baseline = self.evaluate(self.checks)
+            started = self.snapshot()
             for _ in range(max_steps):
                 status_after, answer_after = self.step(think)
                 answer = answer_after if answer_after is not None else answer
@@ -167,46 +172,92 @@ class _Run:
         if status == "invalid_action":
             # If the server's complaint is what ended the mission, show it.
             error = self.reply_error
-        verified, held = False, []
+        held, untracked, tampered = [], None, []
         try:
             # The last successful finish already evaluated this exact state.
-            final = self.passing if status == "checks_passed" else self.evaluate()
-            if self.holdout and final and all(r["passed"] for r in final):
+            final = self.passing if status == "checks_passed" else self.evaluate(self.checks)
+            if self.holdout and final and verdict.passed(final):
                 # Run once, after the model's last reply: nothing here can reach it.
-                held = acceptance.evaluate(self.holdout, self.runner.workspace, self.runner.commands)
+                held = self.evaluate(self.holdout)
             tampered = self.tampered()
         except Exception as e:
-            status, error, tampered = "failed", short(f"{type(e).__name__}: {e}", 500), []
-        if tampered:
-            status = "protected_modified"
-        elif self.checks and status != "failed":
-            if held and not all(r["passed"] for r in held):
-                status = "holdout_failed"
-            elif final and all(r["passed"] for r in final):
-                # Checks that already passed before the mission prove nothing about it.
-                verified = not all(r["passed"] for r in baseline)
-                status = "verified" if verified else "checks_passed_non_discriminating"
-            elif status == "model_finished_unverified":
-                status = "verification_failed"
-        changes, diff, rollback = [], "", None
-        succeeded = verified or status in {"checks_passed_non_discriminating", "model_finished_unverified"}
+            status, error = "failed", short(f"{type(e).__name__}: {e}", 500)
+        changes, diff, rollback, checkpoint_failed = [], "", None, False
         try:
             changes = self.checkpoints.paths(self.mission)
             diff = self.checkpoints.diff(self.mission) if changes else ""
-            if rollback_on_failure and changes and not succeeded:
-                rollback = self.checkpoints.rollback(self.mission)
+            untracked = self.untracked(started)
         except Exception as e:
+            checkpoint_failed = True
             error = short(f"{error + '; ' if error else ''}checkpoint: {type(e).__name__}: {e}", 500)
-        journal.append(self.mission, "mission_finished", {"status": status, "steps": len(self.observations),
-                                                         "verified": verified, "changes": changes})
-        return {"mission": self.mission, "status": status, "verified": verified, "answer": answer, "error": error,
-                "checks": final, "holdout": held, "protected_changes": tampered, "changes": changes, "diff": diff, "rollback": rollback,
+        result = verdict.decide(status, bool(self.checks), baseline, final, held, tampered, self.review_state(),
+                                self.integrity(untracked), checkpoint_failed)
+        if rollback_on_failure and changes and result["status"] not in verdict.KEEPS_CHANGES:
+            try:
+                rollback = self.checkpoints.rollback(self.mission)
+            except Exception as e:
+                error = short(f"{error + '; ' if error else ''}rollback: {type(e).__name__}: {e}", 500)
+        journal.append(self.mission, "mission_finished", {"status": result["status"], "steps": len(self.observations),
+                                                         "verified": result["verified"], "changes": changes,
+                                                         "verdict": result["verdict"]})
+        return {"mission": self.mission, **result, "answer": answer, "error": error,
+                "checks": final, "holdout": held, "protected_changes": tampered, "changes": changes, "diff": diff,
+                "untracked_changes": untracked, "tracking_note": self.tracking_note, "rollback": rollback,
                 "observations": self.observations, "seconds": time.monotonic() - start}
 
-    def evaluate(self):
-        if not self.checks:
+    def measure(self, checks):
+        if not checks:
             return []
-        return acceptance.evaluate(self.checks, self.runner.workspace, self.runner.commands)
+        return acceptance.evaluate(checks, self.runner.workspace, self.runner.commands)
+
+    def evaluate(self, checks):
+        """Run checks and remember any existing file that running them altered."""
+        before = self.snapshot() if any(c.kind == "command" for c in checks) else None
+        results = self.measure(checks)
+        if before is not None:
+            after = self.snapshot()
+            if after is not None:
+                effects = tree.changes(before, after)
+                self.verification_effects.update(effects["modified"], effects["deleted"])
+        return results
+
+    def snapshot(self):
+        if self.runner.commands is None or self.runner.workspace is None or self.tracking_note:
+            return None
+        try:
+            return tree.snapshot(self.runner.workspace.root)
+        except (tree.TreeTooLarge, OSError) as e:
+            self.tracking_note = short(f"command effects are not tracked: {e}", 300)
+            return None
+
+    def untracked(self, started):
+        """What changed since the mission began that no file tool did."""
+        if started is None:
+            return None
+        now = self.snapshot()
+        if now is None:
+            return None
+        key = keyer(self.runner.workspace.root)
+        ours = {key(p) for p in self.checkpoints.written(self.mission)}
+        return {kind: [p for p in paths if key(p) not in ours] for kind, paths in tree.changes(started, now).items()}
+
+    def integrity(self, untracked):
+        issues = []
+        if self.verification_effects:
+            issues.append("verification changed existing files: " + short(", ".join(sorted(self.verification_effects)), 300))
+        if untracked:
+            outside = sorted(set(untracked["modified"] + untracked["deleted"]) - self.verification_effects)
+            if outside:
+                issues.append("files changed outside the file tools, absent from the diff and not restorable: "
+                              + short(", ".join(outside), 300))
+        return issues
+
+    def review_state(self):
+        if not self.review_requested:
+            return "not_requested"
+        if self.review_done:
+            return "completed"
+        return "not_completed" if self.writes else "not_applicable"
 
     def tampered(self):
         if not self.protect:
@@ -319,7 +370,7 @@ class _Run:
     def finish(self, assistant, answer):
         if not self.checks:
             return "model_finished_unverified", answer
-        results = self.evaluate()
+        results = self.evaluate(self.checks)
         failed = [r for r in results if not r["passed"]]
         if not failed:
             if self.review_pending and self.writes:
@@ -330,6 +381,7 @@ class _Run:
                 self.runner.on_event("review", "checks pass; asking for one review of the requirements")
                 return None, answer
             self.passing = results
+            self.review_done = self.review_requested and not self.review_pending
             return "checks_passed", answer
         if self.failed_finish == self.version:
             return "verification_failed", answer
